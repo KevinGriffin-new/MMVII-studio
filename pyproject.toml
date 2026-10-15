@@ -9,7 +9,9 @@ description = "Desktop front end for MMVII: project setup, image import, GCPs an
 requires-python = ">=3.10"
 license = {text = "CeCILL-B"}
 dependencies = [
-    "PySide6>=6.5",
+    # Only QtCore/QtGui/QtWidgets are used; the full PySide6 adds ~450 MB of add-ons
+    # (WebEngine, PDF, ...) to the installer.
+    "PySide6-Essentials>=6.5",
     "pyvista>=0.43",
     "pyvistaqt>=0.11",
     "pyproj>=3.6",
@@ -26,3 +28,25 @@ mmvii-studio = "mmvii_studio.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["mmvii_studio*"]
+
+# Windows installer (MSI) and other native packages: see "Installer" in README.md.
+[tool.briefcase]
+project_name = "mmvii-studio"
+bundle = "io.github.kevingriffin-new"
+version = "0.1.0"
+url = "https://github.com/KevinGriffin-new/MMVII-studio"
+license = "CECILL-B"
+license-files = ["LICENSE.md"]
+author = "Kevin Griffin"
+author_email = "117586586+KevinGriffin-new@users.noreply.github.com"
+
+[tool.briefcase.app.mmvii-studio]
+formal_name = "MMVII Studio"
+description = "Desktop front end for MMVII, with Agisoft Metashape as reference"
+sources = ["mmvii_studio"]
+# Requirements come from [project] dependencies. Qt's translations and QML are not used.
+cleanup_paths = [
+    "**/app_packages/PySide6/translations",
+    "**/app_packages/PySide6/qml",
+]
+test_requires = ["pytest"]

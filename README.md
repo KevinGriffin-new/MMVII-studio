@@ -70,6 +70,33 @@ The project folder is the folder holding the images (subfolders such as MicaSens
 - **GCP files.** MMVII splits fields on spaces and commas, so empty CSV fields would shift
   columns. Studio writes a clean `GCP-<set>.txt` file and imports that instead.
 
+## Installer
+
+A Windows installer (`.msi`) is built with [Briefcase](https://briefcase.readthedocs.io),
+configured under `[tool.briefcase]` in `pyproject.toml`. It bundles its own Python 3.12, so
+the target machine needs nothing else; MMVII and Metashape are not included and are found as
+described above. From the repo root:
+
+```bash
+uv tool run --python 3.12 --from briefcase briefcase create windows --no-input
+uv tool run --python 3.12 --from briefcase briefcase build windows
+uv tool run --python 3.12 --from briefcase briefcase run windows        # try the built app
+uv tool run --python 3.12 --from briefcase briefcase package windows --adhoc-sign
+```
+
+The MSI lands in `dist/` (about 160 MB; the app is about 640 MB installed, under
+`Program Files\Kevin Griffin\MMVII Studio`). It is unsigned, so Windows SmartScreen warns on
+first install.
+
+If `package` stops at "Unable to unpack WiX MSI file" even though the hash was verified,
+msiexec could not read Briefcase's cache folder. Copy `wix-cli-x64.msi` from
+`%LOCALAPPDATA%\BeeWare\briefcase\Cache\tools` to a plain folder, run
+`msiexec /a wix-cli-x64.msi /qn TARGETDIR=<that folder>\out`, and copy `out` back as
+`tools\wix`.
+After changing Studio's code, `briefcase update windows` (or `build -u`) refreshes the app
+before packaging. The same configuration also builds a macOS `.dmg` or a Linux package with
+`briefcase package macOS` / `linux` on those systems.
+
 ## Tests
 
 ```bash
