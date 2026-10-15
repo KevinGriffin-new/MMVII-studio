@@ -59,6 +59,21 @@ which is a single capture).
   from MicMac v1 (`mm3d Tapioca`), which isn't installed. Undecided: build MicMac v1, use
   MMVII's experimental `TieP-Aime*`, or import Metashape tie points (`MMVII ImportTiePMul`).
 
+## Done on Windows (2026-10-14)
+
+Step 1 below is built as Studio's Metashape backend (see the README's *Metashape reference*):
+`mmvii_studio/metashape.py` runs `mmvii_studio/metashape_jobs/align.py`, which covers steps 3
+and 5 for one band per run (no GCP import, no tie-point export, no MultiplaneLayout run yet).
+Facts found on the licensed Lucky-One copy (Metashape Pro 2.2.1 build 20641):
+- `import Metashape` only works inside `metashape.exe -r script.py args`. The bundled
+  `python\python.exe` has no `Metashape` module, and `-platform offscreen` exits without running
+  the script. End scripts with `Metashape.app.quit()` or the window stays open with a seat.
+- Paths of 260+ characters make the script silently not run.
+- Image quality in 2.x: `chunk.analyzeImages(cameras)`, value in `camera.meta["Image/Quality"]`.
+  All other API names in step 3 were right.
+- Metashape reads the pixel size from EXIF only when both FocalPlaneXResolution and
+  FocalPlaneYResolution are present.
+
 ## Task on Windows
 
 ### 0. Prerequisites

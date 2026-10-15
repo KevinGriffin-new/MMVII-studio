@@ -21,6 +21,30 @@ doing the photogrammetry. Studio runs the `MMVII` binary and displays what it wr
 Not yet available: marker placement in images, alignment and bundle adjustment, camera
 calibration estimation, dense cloud, DEM, orthomosaic.
 
+## Metashape reference
+
+Agisoft Metashape Pro is the reference that MMVII's results are checked against. With a
+licensed Metashape installed:
+
+| Book step | Studio |
+|---|---|
+| Estimate Image Quality, Convert reference, Align Photos (Fig. 6), Optimize Cameras | *Metashape ▸ Align photos (reference)…*: one band at a time, the book's settings by default |
+| Reference pane, estimated values | **Metashape** tab: estimated position and yaw/pitch/roll of each image, and its distance to the GPS position |
+| — | *Metashape ▸ Compare with MMVII orientation…*: per-image centre differences against an `MMVII-PhgrProj/Ori/<name>` folder, raw and after a best-fit similarity transform |
+
+Studio writes a job file, runs `metashape -r mmvii_studio/metashape_jobs/align.py job.json`,
+and reads back what the script writes into `Metashape-Reference/<band>/` in the project:
+`cameras.csv` (Studio's table), `cameras.xml` and `calibration-N.xml` (Metashape XML),
+`reference.csv`, `report.pdf`, `project.psx` and `result.json` (version, settings, counts,
+timings).
+
+- Studio looks for Metashape in `$METASHAPE_EXE`, then on `PATH`, then in the default install
+  folders.
+- Metashape's window opens while it runs (`-platform offscreen` does not run scripts on
+  Windows). A floating licence seat is taken for the duration of the run.
+- On Windows keep the project path short: Metashape's Python does not handle paths over 260
+  characters, and Studio refuses to start a run that would hit that limit.
+
 ## Run
 
 Needs a built MMVII (https://github.com/micmac-V2/MMVII). From this folder (the repo root
@@ -51,7 +75,12 @@ The project folder is the folder holding the images (subfolders such as MicaSens
 ```bash
 .venv/bin/python -m pytest tests
 .venv/bin/python tests/make_demo.py /tmp/demo   # synthetic RedEdge-M flight + Boundary.csv
+STUDIO_TEST_METASHAPE=1 .venv/bin/python -m pytest tests -k real   # aligns a rendered flight in Metashape
 ```
+
+`synth.make_textured_flight` renders nadir images of textured hills with GPS EXIF and a
+`truth.csv` of the true camera centres. Metashape aligns them, so the flight can serve as a
+small end-to-end test of the Metashape and, later, the MMVII pipeline.
 
 ## Sample data
 

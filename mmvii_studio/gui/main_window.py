@@ -8,16 +8,19 @@ from pyproj import CRS, Transformer
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-                               QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressDialog, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
+from .. import compare as cmpmod
 from .. import gcp as gcpmod
+from .. import metashape as ms
 from .. import mmvii
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
 from .map_view import MapCamera, MapGCP, MapView
+from .metashape_dialog import AlignDialog, AlignWorker, start_worker
 from .scene_view import SceneView
 
 ALL_BANDS = "All bands"
@@ -91,6 +94,20 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.map_view, "Map")
         self.tabs.addTab(self.scene_view, "3D")
         self.tabs.addTab(self.cameras_table, "Cameras")
+        # Metashape reference: estimated poses, and their differences to GPS and to MMVII
+        self.ms_summary = QLabel("No Metashape result for this band. Metashape ▸ Align photos runs one.")
+        self.ms_summary.setWordWrap(True)
+        self.ms_table = _table(["Image", "Enabled", "Aligned", "Quality", "X", "Y", "Z", "Yaw", "Pitch",
+                                "Roll", "Δ GPS (m)", "Δ MMVII raw", "Δ MMVII fitted"])
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.addWidget(self.ms_summary)
+        lay.addWidget(self.ms_table)
+        self.tabs.addTab(w, "Metashape")
+        self.ms_result: ms.AlignResult | None = None
+        self.ms_comparison: cmpmod.Comparison | None = None
+        self.ms_worker: AlignWorker | None = None
+        self.ms_running = False
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
 
@@ -125,6 +142,8 @@ class MainWindow(QMainWindow):
         self._update_actions()
         exe = mmvii.find_mmvii()
         self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found: set MMVII_BIN.")
+        exe = ms.find_metashape()
+        self.append_log(f"Metashape: {exe}" if exe else "Metashape not found (optional): set METASHAPE_EXE.")
 
     # ---------------- UI construction ----------------
     def _dock(self, title, widget, area):
@@ -148,6 +167,12 @@ class MainWindow(QMainWindow):
         self.act_scan = self._action(m, "&Scan images", self.scan_images, "Ctrl+I")
         self.act_gcp = self._action(m, "&Ground control points…", self.import_gcps, "Ctrl+G")
 
+        m = self.menuBar().addMenu("&Metashape")
+        self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
+        self.act_ms_cancel = self._action(m, "&Cancel run", self.metashape_cancel)
+        m.addSeparator()
+        self.act_ms_compare = self._action(m, "Compare with &MMVII orientation…", self.metashape_compare)
+
         m = self.menuBar().addMenu("&View")
         for d in (self.images_dock, self.gcp_dock, self.log_dock):
             m.addAction(d.toggleViewAction())
@@ -170,6 +195,10 @@ class MainWindow(QMainWindow):
         has = self.project is not None
         for a in (self.act_crs, self.act_scan, self.act_gcp):
             a.setEnabled(has)
+        running = self.ms_running
+        self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
+        self.act_ms_cancel.setEnabled(running)
+        self.act_ms_compare.setEnabled(self.ms_result is not None)
 
     def append_log(self, text: str):
         self.log.appendPlainText(text.rstrip())
@@ -255,6 +284,131 @@ class MainWindow(QMainWindow):
             self.append_log(f"  {w}")
         self.refresh_all()
 
+    # ---------------- Metashape reference ----------------
+    def metashape_align(self):
+        p = self.project
+        if not p.bands:
+            QMessageBox.information(self, "Metashape", "Scan the images first.")
+            return
+        crs = p.effective_crs()
+        dlg = AlignDialog(p.bands, self.band_filter.currentText(), p.root, crs.name, self)
+        if not dlg.exec():
+            return
+        band = dlg.band.currentText()
+        images = [im.path for im in p.images if im.band == band]
+        self.append_log(f"Metashape: aligning {len(images)} {band} images…")
+        # Keep the worker referenced after it finishes: its thread may still be unwinding.
+        self.ms_worker = AlignWorker(root=p.root, images=images, crs=crs, label=band,
+                                     out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings())
+        self.ms_worker.log.connect(self._metashape_log)
+        self.ms_worker.finished.connect(self._metashape_done)  # bound slots run in the GUI thread
+        self.ms_worker.failed.connect(self._metashape_failed)
+        self.ms_running = True
+        start_worker(self.ms_worker, self)
+        self._update_actions()
+
+    def _metashape_log(self, line: str):
+        # progress lines come every 10 %; keep the log readable
+        if not line.endswith("%") or line.endswith(" 0%") or line.endswith("100%"):
+            self.append_log(f"  [Metashape] {line}")
+        self.statusBar().showMessage(f"Metashape: {line}")
+
+    def metashape_cancel(self):
+        if self.ms_running:
+            self.ms_worker.cancel()
+
+    def _metashape_done(self, res: ms.AlignResult):
+        self.ms_running = False
+        band = res.info.get("label", "")
+        i = res.info
+        self.append_log(f"Metashape {i.get('metashape_version')}: aligned {i.get('aligned')} of "
+                        f"{i.get('images')} images in {i.get('total_s')} s → {res.out_dir}")
+        for w in i.get("warnings", []):
+            self.append_log(f"  warning: {w}")
+        self.statusBar().clearMessage()
+        if self.band_filter.currentText() != band:
+            self.band_filter.setCurrentText(band)  # refresh_views loads the result
+        else:
+            self._load_metashape(band)
+        self.tabs.setCurrentIndex(self.tabs.count() - 1)
+        self._update_actions()
+
+    def _metashape_failed(self, message: str, log: str):
+        self.ms_running = False
+        self.statusBar().clearMessage()
+        if log:
+            self.append_log(log)
+        self.append_log(f"Metashape failed: {message}")
+        QMessageBox.critical(self, "Metashape", f"{message}\n\nSee the log for details.")
+        self._update_actions()
+
+    def metashape_compare(self):
+        oris = cmpmod.list_mmvii_oris(self.project.root)
+        if oris:
+            names = [o.name for o in oris] + ["Other folder…"]
+            name, ok = QInputDialog.getItem(self, "Compare with MMVII", "MMVII orientation", names, 0, False)
+            if not ok:
+                return
+            folder = next((o for o in oris if o.name == name), None)
+        else:
+            folder = None
+        if folder is None:
+            d = QFileDialog.getExistingDirectory(self, "MMVII orientation folder (Ori-PerspCentral-*.xml)",
+                                                 str(self.project.root))
+            if not d:
+                return
+            folder = Path(d)
+        other = cmpmod.read_mmvii_ori(folder)
+        if not other:
+            QMessageBox.warning(self, "Compare", f"No Ori-PerspCentral-*.xml in {folder}.")
+            return
+        ref = {c.path: c.est for c in self.ms_result.cameras if c.est is not None}
+        self.ms_comparison = cmpmod.compare_centers(ref, other, label=folder.name)
+        self.append_log(f"Metashape vs MMVII {folder.name}: {self.ms_comparison.summary()}")
+        self._fill_metashape()
+
+    def _load_metashape(self, band: str):
+        out = ms.band_out_dir(self.project.root, band) if band and band != ALL_BANDS else None
+        prev = self.ms_result.out_dir if self.ms_result else None
+        try:
+            self.ms_result = ms.read_result(out) if out and ms.has_result(out) else None
+        except (OSError, ValueError, KeyError) as e:
+            self.append_log(f"Cannot read Metashape result in {out}: {e}")
+            self.ms_result = None
+        if (self.ms_result.out_dir if self.ms_result else None) != prev:
+            self.ms_comparison = None
+        self._fill_metashape()
+        self._update_actions()
+
+    def _fill_metashape(self):
+        res = self.ms_result
+        if res is None:
+            self.ms_summary.setText("No Metashape result for this band. Metashape ▸ Align photos runs one.")
+            _fill(self.ms_table, [])
+            return
+        i = res.info
+        errs = sorted(c.gps_error for c in res.cameras if c.gps_error is not None)
+        text = (f"Metashape {i.get('metashape_version')}, {i.get('crs_name')}: {res.n_aligned} of "
+                f"{len(res.cameras)} images aligned, {i.get('tie_points', 0)} tie points, "
+                f"{i.get('total_s')} s.")
+        if errs:
+            text += f" Estimated vs GPS position: median {errs[len(errs) // 2]:.2f}, max {errs[-1]:.2f}."
+        diffs = {}
+        if self.ms_comparison is not None:
+            text += f"\nMMVII {self.ms_comparison.label}: {self.ms_comparison.summary()}."
+            diffs = {r.name: r for r in self.ms_comparison.rows}
+        text += f"\n{res.out_dir}"
+        self.ms_summary.setText(text)
+        rows = []
+        for c in res.cameras:
+            est, ypr = c.est or (None,) * 3, c.ypr or (None,) * 3
+            d = diffs.get(cmpmod.image_key(c.path))
+            rows.append([Path(c.path).name, "yes" if c.enabled else "no", "yes" if c.aligned else "no",
+                         _fmt(c.quality), *(_fmt(v) for v in est), *(_fmt(v, 2) for v in ypr),
+                         _fmt(c.gps_error), _fmt(d.raw_dist) if d else "",
+                         _fmt(d.residual_dist) if d else ""])
+        _fill(self.ms_table, rows)
+
     # ---------------- views ----------------
     def refresh_all(self):
         p = self.project
@@ -312,6 +466,7 @@ class MainWindow(QMainWindow):
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
         self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "")
         self._update_scene(gps, pos, crs, scene_gcps)
+        self._load_metashape(band)
         n_gcp = len(map_gcps)
         self.status_label.setText(f"{p.root}  |  {crs.name}  |  {len(p.images)} images, "
                                   f"{len(p.captures)} captures  |  {n_gcp} GCPs")

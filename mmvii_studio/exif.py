@@ -169,13 +169,13 @@ def read_image_info(path: Path, root: Path) -> ImageInfo:
 
 
 def find_images(root: Path) -> list[Path]:
-    """All image files under root, skipping MMVII's own folders and hidden folders."""
+    """All image files under root, skipping MMVII's and Metashape's output folders and hidden folders."""
     out = []
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in IMAGE_SUFFIXES:
             continue
         parts = p.relative_to(root).parts
-        if any(part.startswith(("MMVII-", ".")) for part in parts[:-1]):
+        if any(part.startswith(("MMVII-", "Metashape-", ".")) for part in parts[:-1]):
             continue
         out.append(p)
     return out

@@ -1,0 +1,245 @@
+"""Locate and run Agisoft Metashape Pro as the reference for MMVII.
+
+Metashape's Python module only exists inside metashape.exe, so Studio cannot import it.
+Instead it writes a job file, runs `metashape -r <script> <job.json>` and reads back what the
+script wrote into the job's output folder:
+
+  job.json       what to do (written by Studio)
+  studio-job.log progress and messages (written by the script, read while it runs)
+  result.json    written last by the script; its absence means the run failed
+  cameras.csv    one row per image: GPS reference and Metashape's estimated pose
+
+`-platform offscreen` does not run scripts on Windows (the run exits with no output), so
+Metashape briefly shows its window. Each run takes a seat of a floating licence while it lasts.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+JOBS = Path(__file__).with_name("metashape_jobs")
+OUT_DIR = "Metashape-Reference"  # under the project root; skipped by the image scan
+RESULT, LOG, JOB, CAMERAS = "result.json", "studio-job.log", "job.json", "cameras.csv"
+START_TIMEOUT = 180  # seconds until the script must have written its log
+
+_CANDIDATES = [
+    r"C:\Program Files\Agisoft\Metashape Pro\metashape.exe",
+    "/Applications/MetashapePro.app/Contents/MacOS/MetashapePro",
+    "/opt/metashape-pro/metashape.sh",
+]
+
+
+def find_metashape() -> str | None:
+    """METASHAPE_EXE env var, then PATH, then the default install locations."""
+    env = os.environ.get("METASHAPE_EXE")
+    if env and Path(env).is_file():
+        return env
+    for name in ("metashape", "metashape.sh"):
+        on_path = shutil.which(name)
+        if on_path:
+            return on_path
+    return next((c for c in _CANDIDATES if Path(c).is_file()), None)
+
+
+class MetashapeError(RuntimeError):
+    def __init__(self, message: str, log: str = ""):
+        super().__init__(message)
+        self.log = log
+
+
+# Accuracy names of the Align Photos dialog -> matchPhotos(downscale=...)
+ACCURACY = {"Highest": 0, "High": 1, "Medium": 2, "Low": 4, "Lowest": 8}
+
+
+@dataclass
+class AlignSettings:
+    """Align Photos settings. The defaults are the book's chapter 1.2 (Fig. 6)."""
+    accuracy: str = "Highest"
+    generic_preselection: bool = False
+    reference_preselection: bool = True  # mode Source
+    keypoint_limit: int = 40000
+    tiepoint_limit: int = 4000
+    guided_matching: bool = False
+    adaptive_fitting: bool = False
+    min_quality: float = 0.6  # disable images below this Estimate Image Quality score; 0 = keep all
+    optimize: bool = True  # Optimize Cameras with the default parameters
+
+    def to_job(self) -> dict:
+        d = asdict(self)
+        d["downscale"] = ACCURACY[self.accuracy]
+        return d
+
+
+@dataclass
+class MSCamera:
+    """One image in Metashape's result. Coordinates are in the job's CRS, x = easting/longitude."""
+    label: str
+    path: str  # as given in the job (relative to the project root)
+    enabled: bool
+    aligned: bool
+    quality: float | None = None
+    ref: tuple[float, float, float] | None = None
+    est: tuple[float, float, float] | None = None
+    ypr: tuple[float, float, float] | None = None
+
+    @property
+    def gps_error(self) -> float | None:
+        """Distance between the estimated centre and the GPS reference."""
+        if self.ref is None or self.est is None:
+            return None
+        return sum((a - b) ** 2 for a, b in zip(self.est, self.ref)) ** 0.5
+
+
+@dataclass
+class AlignResult:
+    out_dir: Path
+    info: dict = field(default_factory=dict)  # result.json: version, settings, counts, timings
+    cameras: list[MSCamera] = field(default_factory=list)
+
+    @property
+    def n_aligned(self) -> int:
+        return sum(c.aligned for c in self.cameras)
+
+
+def metashape_crs(crs) -> str:
+    """A pyproj CRS as Metashape expects it: 'EPSG::6653', or WKT when there is no EPSG code."""
+    code = crs.to_epsg()
+    return f"EPSG::{code}" if code else crs.to_wkt()
+
+
+def run_job(script: str | Path, job: dict, out_dir: Path, on_log: Callable[[str], None] | None = None,
+            cancelled: Callable[[], bool] | None = None, timeout: float | None = None,
+            exe: list[str] | None = None) -> dict:
+    """Run a Metashape script on a job and return its result.json.
+
+    on_log gets each new line of the script's log while it runs. cancelled() returning True
+    kills Metashape. exe overrides the command that is given `-r script job.json`.
+    """
+    if exe is None:
+        found = find_metashape()
+        if found is None:
+            raise FileNotFoundError("Metashape not found (set METASHAPE_EXE)")
+        exe = [found]
+    out_dir = Path(out_dir)
+    # Metashape's Python is not long-path aware: past MAX_PATH the script silently never runs.
+    longest = max([str((out_dir / "calibration-00.xml").resolve()), str(Path(script).resolve())]
+                  + [str(Path(job.get("root", "."), p).resolve()) for p in job.get("images", [])], key=len)
+    if os.name == "nt" and len(longest) >= 250:
+        raise MetashapeError(f"Path too long for Metashape ({len(longest)} characters, Windows limit 260): "
+                             f"{longest}. Move the project to a shorter folder.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in (RESULT, LOG):
+        (out_dir / name).unlink(missing_ok=True)
+    job_path = out_dir / JOB
+    job_path.write_text(json.dumps({**job, "out_dir": str(out_dir.resolve())}, indent=1))
+
+    proc = subprocess.Popen([*exe, "-r", str(Path(script).resolve()), str(job_path.resolve())],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    t0, pos = time.monotonic(), 0
+    log_path = out_dir / LOG
+    while True:
+        done = proc.poll() is not None
+        pos = _tail(log_path, pos, on_log)
+        if done:
+            break
+        elapsed = time.monotonic() - t0
+        # A script that never starts leaves Metashape's window open, holding a licence seat.
+        no_start = not log_path.is_file() and elapsed > START_TIMEOUT
+        if (cancelled and cancelled()) or (timeout and elapsed > timeout) or no_start:
+            proc.kill()
+            proc.wait()
+            raise MetashapeError(
+                "Metashape run cancelled" if cancelled and cancelled() else
+                f"The Metashape script did not start within {START_TIMEOUT} s" if no_start else
+                f"Metashape timed out after {timeout:.0f} s", _read(log_path))
+        time.sleep(0.3)
+
+    result_path = out_dir / RESULT
+    if not result_path.is_file():
+        raise MetashapeError(f"Metashape exited (code {proc.returncode}) without writing {RESULT}",
+                             _read(log_path))
+    result = json.loads(result_path.read_text())
+    if not result.get("ok"):
+        raise MetashapeError(result.get("error", "Metashape script failed"), _read(log_path))
+    return result
+
+
+def _tail(path: Path, pos: int, on_log) -> int:
+    if not path.is_file():
+        return pos
+    with open(path, "rb") as f:
+        f.seek(pos)
+        data = f.read()
+    # only pass on complete lines
+    end = data.rfind(b"\n") + 1
+    if on_log:
+        for line in data[:end].decode("utf-8", "replace").splitlines():
+            on_log(line)
+    return pos + end
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+
+# ---------------- Align Photos ----------------
+
+def band_out_dir(root: Path, band: str) -> Path:
+    return Path(root) / OUT_DIR / (band or "All")
+
+
+def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSettings | None = None,
+          label: str = "", **kw) -> AlignResult:
+    """Align images (paths relative to root) in Metashape and export their poses into out_dir.
+
+    crs is the pyproj CRS the camera references are converted to before alignment and the
+    estimated centres are written in (the book's "Convert reference").
+    """
+    if not images:
+        raise ValueError("No images to align")
+    settings = settings or AlignSettings()
+    root = Path(root).resolve()
+    job = {"task": "align", "label": label, "root": str(root), "images": list(images),
+           "crs": metashape_crs(crs), "crs_name": crs.name, "settings": settings.to_job()}
+    run_job(JOBS / "align.py", job, out_dir, **kw)
+    return read_result(out_dir)
+
+
+def read_result(out_dir: Path) -> AlignResult:
+    out_dir = Path(out_dir)
+    info = json.loads((out_dir / RESULT).read_text())
+    return AlignResult(out_dir, info, read_cameras_csv(out_dir / CAMERAS))
+
+
+def has_result(out_dir: Path) -> bool:
+    return (Path(out_dir) / RESULT).is_file() and (Path(out_dir) / CAMERAS).is_file()
+
+
+def read_cameras_csv(path: Path) -> list[MSCamera]:
+    def num(s):
+        return float(s) if s not in ("", None) else None
+
+    def triple(row, prefix, names="xyz"):
+        vals = [num(row[f"{prefix}_{n}"]) for n in names]
+        return None if any(v is None for v in vals) else tuple(vals)
+
+    cams = []
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            cams.append(MSCamera(label=row["label"], path=row["path"], enabled=row["enabled"] == "1",
+                                 aligned=row["aligned"] == "1", quality=num(row["quality"]),
+                                 ref=triple(row, "ref"), est=triple(row, "est"),
+                                 ypr=triple(row, "est", ("yaw", "pitch", "roll"))))
+    return cams
+
+
+CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
+                  "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll"]
