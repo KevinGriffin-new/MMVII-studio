@@ -30,6 +30,7 @@ licensed Metashape installed:
 |---|---|
 | Estimate Image Quality, Convert reference, Align Photos (Fig. 6), Optimize Cameras | *Metashape ▸ Align photos (reference)…*: one band at a time, the book's settings by default |
 | Reference pane, estimated values | **Metashape** tab: estimated position and yaw/pitch/roll of each image, and its distance to the GPS position |
+| Detect Markers, scale bars, Update / Optimize (close-range labs) | Same dialog: *Coded targets* (circular 12–20 bit, or Auto) and *Scale bars*, one per line as `1 2 3.672` (target 1 to target 2, metres). Marker reprojection errors and given vs estimated scale-bar lengths show in the **Metashape** tab and go to `markers.csv` / `scalebars.csv`. Photos without GPS stay in Metashape's local frame, metric once scaled |
 | — | *Metashape ▸ Compare with MMVII orientation…*: per-image centre differences against an `MMVII-PhgrProj/Ori/<name>` folder, raw and after a best-fit similarity transform |
 
 Studio writes a job file, runs `metashape -r mmvii_studio/metashape_jobs/align.py job.json`,

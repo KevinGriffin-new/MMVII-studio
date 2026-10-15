@@ -66,6 +66,31 @@ def test_align_runs_job_and_reads_cameras(tmp_path):
     assert ms.has_result(tmp_path / "out")
 
 
+def test_scale_bar_parse():
+    assert ms.ScaleBar.parse("1 2 3.672") == ms.ScaleBar("target 1", "target 2", 3.672, 0.001)
+    assert ms.ScaleBar.parse("target 1, target 3, 1.878, 0.002") == ms.ScaleBar("target 1", "target 3", 1.878, 0.002)
+    with pytest.raises(ValueError):
+        ms.ScaleBar.parse("1 2")
+
+
+def test_align_with_targets_and_scale_bars(tmp_path):
+    s = ms.AlignSettings(detect_targets="auto")
+    bars = [ms.ScaleBar.parse("1 2 3.672"), ms.ScaleBar.parse("1 3 1.878")]
+    res = ms.align(tmp_path, ["a.jpg", "b.jpg"], CRS.from_epsg(32610), tmp_path / "out", settings=s,
+                   scalebars=bars, exe=FAKE)
+    assert res.info["settings"]["detect_targets"] == "auto"
+    assert [(m.label, m.n_projections, m.error_px) for m in res.markers] == [("target 1", 12, 0.31), ("target 2", 9, 0.42)]
+    assert res.markers[1].position == (3.6725, 0.0, 0.0)
+    assert [b.label for b in res.scalebars] == ["target 1_target 2", "target 1_target 3"]
+    assert res.scalebars[0].error == pytest.approx(0.0005)
+
+
+def test_scale_bars_need_targets(tmp_path):
+    with pytest.raises(ValueError, match="detect_targets"):
+        ms.align(tmp_path, ["a.jpg"], CRS.from_epsg(32610), tmp_path / "out",
+                 scalebars=[ms.ScaleBar.parse("1 2 3.672")], exe=FAKE)
+
+
 @pytest.mark.parametrize("mode, message", [("fail", "no licence"), ("crash", "without writing result.json")])
 def test_align_failures_raise_with_log(tmp_path, mode, message):
     with pytest.raises(ms.MetashapeError, match=message) as e:

@@ -66,8 +66,8 @@ def estimated_pose(chunk, cam):
     if cam.transform is None:
         return None, None
     T = chunk.transform.matrix
-    if T is None or chunk.crs is None:
-        c = cam.center
+    if T is None or chunk.crs is None:  # local frame (no references); metric once scale bars are set
+        c = to_world(chunk, cam.center)
         return (c.x, c.y, c.z), None
     c = T.mulp(cam.center)
     p = chunk.crs.project(c)
@@ -75,6 +75,90 @@ def estimated_pose(chunk, cam):
     R = (m * T * cam.transform * Metashape.Matrix().Diag([1, -1, -1, 1])).rotation()
     ypr = Metashape.utils.mat2ypr(R)
     return (p.x, p.y, p.z), (ypr.x, ypr.y, ypr.z)
+
+
+CIRCULAR = ["CircularTarget12bit", "CircularTarget14bit", "CircularTarget16bit", "CircularTarget20bit"]
+
+
+def detect_targets(chunk, s, result, log):
+    """Tools > Markers > Detect Markers. 'auto' tries the circular coded types in turn."""
+    kinds = CIRCULAR if s["detect_targets"] == "auto" else [s["detect_targets"]]
+    for kind in kinds:
+        t0 = time.time()
+        log.write("Detect markers (%s)…" % kind)
+        chunk.detectMarkers(target_type=getattr(Metashape.TargetType, kind),
+                            tolerance=s.get("target_tolerance", 50), progress=log.progress("Detect markers"))
+        result["timings_s"]["Detect markers " + kind] = round(time.time() - t0, 2)
+        if chunk.markers:
+            break
+    result["target_type"] = kind if chunk.markers else None
+    log.write("Detected %d markers: %s" % (len(chunk.markers), ", ".join(m.label for m in chunk.markers)))
+
+
+def add_scalebars(chunk, bars, result, log):
+    by_label = {m.label: m for m in chunk.markers}
+    for b in bars:
+        m1, m2 = by_label.get(b["a"]), by_label.get(b["b"])
+        if m1 is None or m2 is None:
+            missing = [x for x, m in ((b["a"], m1), (b["b"], m2)) if m is None]
+            result["warnings"].append("scale bar %s-%s: marker %s not detected" % (b["a"], b["b"], ", ".join(missing)))
+            log.write(result["warnings"][-1])
+            continue
+        sb = chunk.addScalebar(m1, m2)
+        sb.reference.distance = b["distance"]
+        sb.reference.accuracy = b.get("accuracy", 0.001)
+        sb.reference.enabled = True
+        log.write("Scale bar %s: %.4f m" % (sb.label, b["distance"]))
+
+
+def to_world(chunk, p):
+    T = chunk.transform.matrix
+    return T.mulp(p) if T is not None else p
+
+
+def write_markers(chunk, out, result, log):
+    """markers.csv (RMS reprojection error per marker) and scalebars.csv (given vs estimated)."""
+    rows, all_err = [], []
+    for m in chunk.markers:
+        errs = []
+        if m.position is not None:
+            for cam, proj in m.projections.items():
+                if cam.transform is not None and proj.valid:
+                    q = cam.project(m.position)
+                    if q is not None:  # proj.coord is a 3-vector in 2.x; compare x, y only
+                        c = proj.coord
+                        errs.append(((q.x - c.x) ** 2 + (q.y - c.y) ** 2) ** 0.5)
+        all_err += errs
+        pos = to_world(chunk, m.position) if m.position is not None else None
+        if pos is not None and chunk.crs is not None and chunk.transform.matrix is not None:
+            pos = chunk.crs.project(pos)  # geocentric -> project CRS, like the cameras
+        rms = (sum(e * e for e in errs) / len(errs)) ** 0.5 if errs else None
+        rows.append([m.label, len(m.projections.keys()), *(fmt(v) for v in (pos or (None,) * 3)), fmt(rms)])
+    with open(os.path.join(out, "markers.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["label", "projections", "x", "y", "z", "error_px"])
+        w.writerows(rows)
+
+    bars, sq = [], []
+    with open(os.path.join(out, "scalebars.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["label", "distance", "estimated", "error"])
+        for sb in chunk.scalebars:
+            p0, p1 = sb.point0.position, sb.point1.position
+            est = (to_world(chunk, p0) - to_world(chunk, p1)).norm() if p0 is not None and p1 is not None else None
+            d = sb.reference.distance
+            err = est - d if est is not None and d is not None else None
+            if err is not None:
+                sq.append(err * err)
+            w.writerow([sb.label, fmt(d), fmt(est), fmt(err)])
+            bars.append({"label": sb.label, "distance": d, "estimated": est, "error": err})
+    result["markers"] = len(chunk.markers)
+    result["marker_error_px"] = (sum(e * e for e in all_err) / len(all_err)) ** 0.5 if all_err else None
+    result["scalebars"] = bars
+    result["scalebar_rms_m"] = (sum(sq) / len(sq)) ** 0.5 if sq else None
+    result["scale"] = chunk.transform.scale
+    for b in bars:
+        log.write("Scale bar %s: given %s, estimated %s" % (b["label"], b["distance"], b["estimated"]))
 
 
 def run(job, out, log, result):
@@ -98,11 +182,17 @@ def run(job, out, log, result):
 
     # Convert reference: GPS positions come in as WGS 84; express them in the project CRS.
     src, dst = chunk.crs, Metashape.CoordinateSystem(job["crs"])
+    has_ref = False
     for cam in chunk.cameras:
         loc = cam.reference.location
         if loc is not None:
             cam.reference.location = Metashape.CoordinateSystem.transform(loc, src, dst)
-    chunk.crs = dst
+            has_ref = True
+    # Without camera positions (e.g. close-range photos) keep Metashape's local frame.
+    chunk.crs = dst if has_ref else None
+    result["local_frame"] = not has_ref
+    if not has_ref:
+        log.write("No camera positions: working in a local frame")
 
     quality = {}
     if s["min_quality"] > 0:
@@ -120,17 +210,35 @@ def run(job, out, log, result):
         downscale=s["downscale"], generic_preselection=s["generic_preselection"],
         reference_preselection=s["reference_preselection"],
         reference_preselection_mode=Metashape.ReferencePreselectionSource,
-        keypoint_limit=s["keypoint_limit"], tiepoint_limit=s["tiepoint_limit"],
+        keypoint_limit=s["keypoint_limit"], keypoint_limit_per_mpx=s.get("keypoint_limit_per_mpx", 1000),
+        tiepoint_limit=s["tiepoint_limit"],
         guided_matching=s["guided_matching"], reset_matches=True, progress=cb))
     stage(result, log, "Align cameras",
           lambda cb: chunk.alignCameras(adaptive_fitting=s["adaptive_fitting"], progress=cb))
     n_aligned = sum(c.transform is not None for c in chunk.cameras)
+
+    if s.get("detect_targets"):
+        detect_targets(chunk, s, result, log)
+        add_scalebars(chunk, job.get("scalebars", []), result, log)
+        chunk.updateTransform()
     if s["optimize"] and n_aligned >= 2:
         stage(result, log, "Optimize cameras", lambda cb: chunk.optimizeCameras(progress=cb))
     chunk.updateTransform()
 
+    def export(name, fn):
+        try:
+            fn(os.path.join(out, name))
+        except Exception as e:  # keep going: the processing is done, keep what can be written
+            result["warnings"].append("%s: %s" % (name, e))
+            log.write("Could not write %s: %s" % (name, e))
+            log.write(traceback.format_exc())
+
+    # Save first: the alignment can take an hour, and a bug in a report below must not lose it.
+    export("project.psx", doc.save)
+    export("markers.csv", lambda p: write_markers(chunk, out, result, log))
+
     result.update({"images": len(chunk.cameras), "enabled": sum(c.enabled for c in chunk.cameras),
-                   "aligned": n_aligned, "georeferenced": chunk.transform.matrix is not None,
+                   "aligned": n_aligned, "georeferenced": has_ref and chunk.transform.matrix is not None,
                    "tie_points": len(chunk.tie_points.points) if chunk.tie_points else 0})
     log.write("Aligned %d of %d images" % (n_aligned, len(chunk.cameras)))
 
@@ -147,13 +255,6 @@ def run(job, out, log, result):
                        + [fmt(v) for v in (est or (None,) * 3)]
                        + [fmt(v) for v in (ypr or (None,) * 3)])
 
-    def export(name, fn):
-        try:
-            fn(os.path.join(out, name))
-        except Exception as e:  # keep going: cameras.csv is the main output
-            result["warnings"].append("%s: %s" % (name, e))
-            log.write("Could not write %s: %s" % (name, e))
-
     export("cameras.xml", lambda p: chunk.exportCameras(p, format=Metashape.CamerasFormatXML))
     for i, sensor in enumerate(chunk.sensors):
         export("calibration-%d.xml" % i,
@@ -165,7 +266,7 @@ def run(job, out, log, result):
     export("reference.csv", lambda p: chunk.exportReference(
         p, format=Metashape.ReferenceFormatCSV, items=Metashape.ReferenceItemsCameras,
         columns="noxyzuvwUVWdef", delimiter=","))
-    export("project.psx", doc.save)
+    export("project.psx", doc.save)  # again, now with everything
     export("report.pdf", lambda p: chunk.exportReport(p, title="MMVII Studio reference: %s" % chunk.label))
 
 

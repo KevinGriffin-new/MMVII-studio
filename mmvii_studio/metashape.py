@@ -8,6 +8,8 @@ script wrote into the job's output folder:
   studio-job.log progress and messages (written by the script, read while it runs)
   result.json    written last by the script; its absence means the run failed
   cameras.csv    one row per image: GPS reference and Metashape's estimated pose
+  markers.csv    detected coded targets and their reprojection errors (with detect_targets)
+  scalebars.csv  given and estimated scale-bar lengths
 
 `-platform offscreen` does not run scripts on Windows (the run exits with no output), so
 Metashape briefly shows its window. Each run takes a seat of a floating licence while it lasts.
@@ -28,6 +30,7 @@ from typing import Callable
 JOBS = Path(__file__).with_name("metashape_jobs")
 OUT_DIR = "Metashape-Reference"  # under the project root; skipped by the image scan
 RESULT, LOG, JOB, CAMERAS = "result.json", "studio-job.log", "job.json", "cameras.csv"
+MARKERS, SCALEBARS = "markers.csv", "scalebars.csv"
 START_TIMEOUT = 180  # seconds until the script must have written its log
 
 _CANDIDATES = [
@@ -69,13 +72,55 @@ class AlignSettings:
     tiepoint_limit: int = 4000
     guided_matching: bool = False
     adaptive_fitting: bool = False
+    keypoint_limit_per_mpx: int = 1000  # Metashape's default
     min_quality: float = 0.6  # disable images below this Estimate Image Quality score; 0 = keep all
     optimize: bool = True  # Optimize Cameras with the default parameters
+    # Detect Markers after alignment: "" = off, "auto" = try the circular coded types in turn,
+    # or a Metashape.TargetType name such as "CircularTarget12bit".
+    detect_targets: str = ""
+    target_tolerance: int = 50
 
     def to_job(self) -> dict:
         d = asdict(self)
         d["downscale"] = ACCURACY[self.accuracy]
         return d
+
+
+@dataclass
+class ScaleBar:
+    """A known distance between two markers (labels as Metashape names detected targets)."""
+    a: str
+    b: str
+    distance: float  # metres
+    accuracy: float = 0.001
+
+    @classmethod
+    def parse(cls, text: str) -> "ScaleBar":
+        """'1 2 3.672' or 'target 1, target 2, 3.672[, 0.001]'; bare numbers become 'target N'."""
+        parts = [p.strip() for p in (text.split(",") if "," in text else text.split())]
+        if len(parts) not in (3, 4):
+            raise ValueError(f"Scale bar needs: marker, marker, distance[, accuracy]: {text!r}")
+        a, b = (f"target {p}" if p.isdigit() else p for p in parts[:2])
+        return cls(a, b, float(parts[2]), float(parts[3]) if len(parts) == 4 else 0.001)
+
+
+@dataclass
+class MSMarker:
+    label: str
+    n_projections: int
+    position: tuple[float, float, float] | None  # in the chunk frame (local metres once scaled)
+    error_px: float | None  # RMS reprojection error over its projections
+
+
+@dataclass
+class MSScaleBar:
+    label: str
+    distance: float | None  # given
+    estimated: float | None
+
+    @property
+    def error(self) -> float | None:
+        return None if self.distance is None or self.estimated is None else self.estimated - self.distance
 
 
 @dataclass
@@ -103,6 +148,8 @@ class AlignResult:
     out_dir: Path
     info: dict = field(default_factory=dict)  # result.json: version, settings, counts, timings
     cameras: list[MSCamera] = field(default_factory=list)
+    markers: list[MSMarker] = field(default_factory=list)
+    scalebars: list[MSScaleBar] = field(default_factory=list)
 
     @property
     def n_aligned(self) -> int:
@@ -197,18 +244,22 @@ def band_out_dir(root: Path, band: str) -> Path:
 
 
 def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSettings | None = None,
-          label: str = "", **kw) -> AlignResult:
+          label: str = "", scalebars: list[ScaleBar] | None = None, **kw) -> AlignResult:
     """Align images (paths relative to root) in Metashape and export their poses into out_dir.
 
     crs is the pyproj CRS the camera references are converted to before alignment and the
-    estimated centres are written in (the book's "Convert reference").
+    estimated centres are written in (the book's "Convert reference"). Scale bars need markers,
+    i.e. settings.detect_targets.
     """
     if not images:
         raise ValueError("No images to align")
     settings = settings or AlignSettings()
+    if scalebars and not settings.detect_targets:
+        raise ValueError("Scale bars need markers: set detect_targets")
     root = Path(root).resolve()
     job = {"task": "align", "label": label, "root": str(root), "images": list(images),
-           "crs": metashape_crs(crs), "crs_name": crs.name, "settings": settings.to_job()}
+           "crs": metashape_crs(crs), "crs_name": crs.name, "settings": settings.to_job(),
+           "scalebars": [asdict(s) for s in scalebars or []]}
     run_job(JOBS / "align.py", job, out_dir, **kw)
     return read_result(out_dir)
 
@@ -216,16 +267,36 @@ def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSett
 def read_result(out_dir: Path) -> AlignResult:
     out_dir = Path(out_dir)
     info = json.loads((out_dir / RESULT).read_text())
-    return AlignResult(out_dir, info, read_cameras_csv(out_dir / CAMERAS))
+    return AlignResult(out_dir, info, read_cameras_csv(out_dir / CAMERAS),
+                       read_markers_csv(out_dir / MARKERS), read_scalebars_csv(out_dir / SCALEBARS))
 
 
 def has_result(out_dir: Path) -> bool:
     return (Path(out_dir) / RESULT).is_file() and (Path(out_dir) / CAMERAS).is_file()
 
 
+def _num(s):
+    return float(s) if s not in ("", None) else None
+
+
+def read_markers_csv(path: Path) -> list[MSMarker]:
+    if not Path(path).is_file():
+        return []
+    with open(path, newline="") as f:
+        return [MSMarker(r["label"], int(r["projections"]),
+                         None if r["x"] == "" else (float(r["x"]), float(r["y"]), float(r["z"])),
+                         _num(r["error_px"])) for r in csv.DictReader(f)]
+
+
+def read_scalebars_csv(path: Path) -> list[MSScaleBar]:
+    if not Path(path).is_file():
+        return []
+    with open(path, newline="") as f:
+        return [MSScaleBar(r["label"], _num(r["distance"]), _num(r["estimated"])) for r in csv.DictReader(f)]
+
+
 def read_cameras_csv(path: Path) -> list[MSCamera]:
-    def num(s):
-        return float(s) if s not in ("", None) else None
+    num = _num
 
     def triple(row, prefix, names="xyz"):
         vals = [num(row[f"{prefix}_{n}"]) for n in names]

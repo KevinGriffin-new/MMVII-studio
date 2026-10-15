@@ -74,6 +74,22 @@ Facts found on the licensed Lucky-One copy (Metashape Pro 2.2.1 build 20641):
 - Metashape reads the pixel size from EXIF only when both FocalPlaneXResolution and
   FocalPlaneYResolution are present.
 
+### MMVII equivalents of coded targets and scale bars (checked in micmac-V2/MMVII `main`, 2026-10-15)
+
+For close-range work like BCIT GEOM 3071 Lab W5 (three Metashape circular coded targets,
+scale bars 1–2 = 3.672 m and 1–3 = 1.878 m):
+- **Targets.** MMVII's `eCERN` family is meant for AICON/Metashape-style circular codes:
+  `MMVII CodedTargetGenerateEncoding CERN 12`, then `CodedTargetGenerate <enc>.xml` (spec
+  `*_FullSpecif.xml`), then `CodedTargetCircExtract <images> <FullSpecif.xml>`. Measures go to
+  `MMVII-PhgrProj/ObjMesInstr/<Out>/MesIm-<image>.xml`. Unverified: that MMVII's 12-bit lookup
+  (`MMVII-RessourceDir/CodeCircTaget/12bit_lookup.txt`) numbers codes the same way as Metashape,
+  and that its ring proportions (`RayCern123`) match Metashape's printed targets.
+- **Scale bars.** No distance argument in `OriBundleAdj`. Distances go through the topo module:
+  an OBS file with lines `3 <PtA> <PtB> <distance> <sigma>` (code 3 = 3D distance),
+  `MMVII ImportOBS file.obs <Topo>`, then `OriBundleAdj ... GCP3D=[[<Set>,1]] GCP2D=[[<Mes>,1]]
+  TopoDirIn=<Topo>`. Points must be GCP names (free points allowed) and the system must be RTL.
+  Unverified: a pure scale-bar setup with no known coordinates.
+
 ## Task on Windows
 
 ### 0. Prerequisites

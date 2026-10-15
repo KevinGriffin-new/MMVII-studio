@@ -299,7 +299,8 @@ class MainWindow(QMainWindow):
         self.append_log(f"Metashape: aligning {len(images)} {band} images…")
         # Keep the worker referenced after it finishes: its thread may still be unwinding.
         self.ms_worker = AlignWorker(root=p.root, images=images, crs=crs, label=band,
-                                     out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings())
+                                     out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings(),
+                                     scalebars=dlg.scale_bars())
         self.ms_worker.log.connect(self._metashape_log)
         self.ms_worker.finished.connect(self._metashape_done)  # bound slots run in the GUI thread
         self.ms_worker.failed.connect(self._metashape_failed)
@@ -393,6 +394,15 @@ class MainWindow(QMainWindow):
                 f"{i.get('total_s')} s.")
         if errs:
             text += f" Estimated vs GPS position: median {errs[len(errs) // 2]:.2f}, max {errs[-1]:.2f}."
+        if i.get("local_frame"):
+            text += " No camera positions: local frame" + (", scaled by scale bars." if res.scalebars else ".")
+        if res.markers:
+            text += "\nMarkers: " + "; ".join(
+                f"{m.label} ({m.n_projections} images, {_fmt(m.error_px, 2) or '–'} px)" for m in res.markers)
+        if res.scalebars:
+            text += "\nScale bars (given → estimated, error): " + "; ".join(
+                f"{b.label} {_fmt(b.distance, 4)} → {_fmt(b.estimated, 4)} m, "
+                f"{'–' if b.error is None else f'{b.error * 1000:+.1f} mm'}" for b in res.scalebars)
         diffs = {}
         if self.ms_comparison is not None:
             text += f"\nMMVII {self.ms_comparison.label}: {self.ms_comparison.summary()}."

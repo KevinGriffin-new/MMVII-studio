@@ -35,5 +35,10 @@ with open(out / "cameras.csv", "w", newline="") as f:
         est = [100.0 + k, 200.0, 50.5] if aligned else ["", "", ""]
         ypr = [1.0, 2.0, 3.0] if aligned else ["", "", ""]
         w.writerow([Path(p).stem, p, 1, int(aligned), 0.8, 100.0 + k, 200.0, 50.0, *est, *ypr])
+if job["settings"].get("detect_targets"):
+    (out / "markers.csv").write_text("label,projections,x,y,z,error_px\n"
+                                     "target 1,12,0.0,0.0,0.0,0.31\ntarget 2,9,3.6725,0.0,0.0,0.42\n")
+    rows = "".join(f"{b['a']}_{b['b']},{b['distance']},{b['distance'] + 0.0005},0.0005\n" for b in job["scalebars"])
+    (out / "scalebars.csv").write_text("label,distance,estimated,error\n" + rows)
 (out / "result.json").write_text(json.dumps({"ok": True, "metashape_version": "fake", "aligned": len(job["images"]) - 1,
                                              "settings": job["settings"], "crs": job["crs"]}))
