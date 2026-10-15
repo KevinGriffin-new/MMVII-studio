@@ -37,7 +37,7 @@ def test_dji_xmp_altitude_and_bands(tmp_path):
     proj = Project.open(tmp_path)
     proj.scan_images()
     assert proj.bands == ["RGB", "Green", "NIR"]
-    rgb = proj.captures["DJI_20230421120000_0002"]["RGB"]
+    rgb = proj.captures["DJI_0002"]["RGB"]
     assert rgb.alt == pytest.approx(263.5)  # XMP AbsoluteAltitude wins over EXIF
     assert rgb.rel_alt == pytest.approx(12.0)
     assert rgb.focal_35mm == 24
@@ -54,6 +54,15 @@ def test_project_roundtrip_and_auto_utm(tmp_path):
     assert q.effective_crs().to_epsg() == 32610  # Vancouver area -> UTM 10N
     q.crs = "EPSG:6653"
     assert horizontal(q.effective_crs()).to_epsg() == 3157
+
+
+def test_dji_capture_spans_two_timestamps():
+    """Mavic 3M: the band files of a capture can be stamped a second after the RGB file."""
+    names = ["DJI_20240525122750_0002_D.JPG", "DJI_20240525122751_0002_MS_G.TIF",
+             "DJI_20240525122751_0002_MS_NIR.TIF", "DJI_20240525122752_0003_D.JPG"]
+    caps = group_captures([ImageInfo(path=f"005/{n}") for n in names])
+    assert {k: sorted(v) for k, v in caps.items()} == {"005/DJI_0002": ["Green", "NIR", "RGB"],
+                                                       "005/DJI_0003": ["RGB"]}
 
 
 def test_classify_fallback():

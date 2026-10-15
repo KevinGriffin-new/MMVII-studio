@@ -2,7 +2,7 @@
 
 A capture is one trigger of the camera; it holds one image per band. Supported naming:
   MicaSense:      IMG_0012_1.tif ... IMG_0012_5.tif     (band = rig index)
-  DJI Mavic 3M:   DJI_20230609120000_0012_MS_NIR.TIF, ..._D.JPG (RGB)
+  DJI Mavic 3M:   DJI_20230609120000_0012_MS_NIR.TIF, ..._D.JPG (RGB)  -> capture DJI_0012
 Any other image becomes a single-band "RGB" capture, unless XMP gives a band name.
 """
 
@@ -19,7 +19,10 @@ MICASENSE_BANDS = {1: "Blue", 2: "Green", 3: "Red", 4: "NIR", 5: "RedEdge", 6: "
 DJI_MS_BANDS = {"D": "RGB", "V": "RGB", "MS_G": "Green", "MS_R": "Red", "MS_RE": "RedEdge", "MS_NIR": "NIR"}
 
 _RE_MICASENSE = re.compile(r"^(?P<cap>IMG_\d+)_(?P<band>\d+)$", re.I)
-_RE_DJI = re.compile(r"^(?P<cap>DJI_\d+_\d+)_(?P<band>MS_[A-Z]+|D|V)$", re.I)
+# DJI stamps each file with its own write time, so the RGB and band files of one capture can
+# differ by a second (..._122750_0002_D.JPG, ..._122751_0002_MS_G.TIF). The sequence number
+# identifies the capture within a flight folder.
+_RE_DJI = re.compile(r"^DJI_\d+_(?P<seq>\d+)_(?P<band>MS_[A-Z]+|D|V)$", re.I)
 
 # Display order for band names
 BAND_ORDER = ["RGB", "Blue", "Green", "Red", "RedEdge", "NIR", "LWIR", "Panchro"]
@@ -47,7 +50,7 @@ def classify(info: ImageInfo) -> tuple[str, str]:
     if m:
         token = m.group("band").upper()
         band = info.band or DJI_MS_BANDS.get(token, token)
-        return _join(folder, m.group("cap")), _norm_band(band)
+        return _join(folder, f"DJI_{m.group('seq')}"), _norm_band(band)
 
     return _join(folder, stem), _norm_band(info.band or "RGB")
 
