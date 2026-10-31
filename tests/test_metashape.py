@@ -66,6 +66,30 @@ def test_align_runs_job_and_reads_cameras(tmp_path):
     assert ms.has_result(tmp_path / "out")
 
 
+def test_camera_rotation_read_and_old_results(tmp_path):
+    """cameras.csv with the r11..r33 columns gives a rotation; older files without them give None."""
+    row = ["IMG", "a/IMG.jpg", "1", "1", "0.8", "", "", "", "1.0", "2.0", "3.0", "", "", "",
+           "0", "1", "0", "1", "0", "0", "0", "0", "-1"]
+    (tmp_path / "cameras.csv").write_text(",".join(ms.CAMERA_COLUMNS) + "\n" + ",".join(row) + "\n")
+    cam, = ms.read_cameras_csv(tmp_path / "cameras.csv")
+    assert cam.rot == (0, 1, 0, 1, 0, 0, 0, 0, -1) and cam.est == (1.0, 2.0, 3.0)
+    res = ms.align(tmp_path, ["a.jpg"], CRS.from_epsg(32610), tmp_path / "out", exe=FAKE)  # old columns
+    assert all(c.rot is None for c in res.cameras)
+
+
+def test_frusta_geometry():
+    from mmvii_studio.gui.scene_view import SceneCamera, frusta, frustum_depth
+    # camera at the origin looking down -z (nadir), image x = east, image y (down) = south
+    R = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], float)
+    mesh = frusta([SceneCamera("a", (0, 0, 0), R), SceneCamera("b", (5, 0, 0), None)], (400, 300, 200), 2.0)
+    pts = np.asarray(mesh.points)
+    assert len(pts) == 6  # the camera without rotation draws no frustum
+    assert np.allclose(pts[0], 0)
+    assert np.allclose(pts[1], [-2, 1.5, -2]) and np.allclose(pts[3], [2, -1.5, -2])  # corners 2 m below
+    assert np.allclose(pts[5], [0, 2.25, -2])  # top-edge mark is on the image's top side: north
+    assert frustum_depth(np.array([[0, 0, 0], [4, 0, 0], [0, 6, 0]], float)) == pytest.approx(2.0)
+
+
 def test_scale_bar_parse():
     assert ms.ScaleBar.parse("1 2 3.672") == ms.ScaleBar("target 1", "target 2", 3.672, 0.001)
     assert ms.ScaleBar.parse("target 1, target 3, 1.878, 0.002") == ms.ScaleBar("target 1", "target 3", 1.878, 0.002)

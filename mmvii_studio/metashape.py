@@ -134,6 +134,9 @@ class MSCamera:
     ref: tuple[float, float, float] | None = None
     est: tuple[float, float, float] | None = None
     ypr: tuple[float, float, float] | None = None
+    # Camera-to-world rotation, row-major. Columns: camera x (right), y (down), z (viewing
+    # direction) in east/north/up, or in the local frame. None in results from before 2026-10.
+    rot: tuple[float, ...] | None = None
 
     @property
     def gps_error(self) -> float | None:
@@ -302,15 +305,20 @@ def read_cameras_csv(path: Path) -> list[MSCamera]:
         vals = [num(row[f"{prefix}_{n}"]) for n in names]
         return None if any(v is None for v in vals) else tuple(vals)
 
+    def rotation(row):
+        vals = [num(row.get(f"r{i}{j}")) for i in (1, 2, 3) for j in (1, 2, 3)]
+        return None if any(v is None for v in vals) else tuple(vals)
+
     cams = []
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             cams.append(MSCamera(label=row["label"], path=row["path"], enabled=row["enabled"] == "1",
                                  aligned=row["aligned"] == "1", quality=num(row["quality"]),
                                  ref=triple(row, "ref"), est=triple(row, "est"),
-                                 ypr=triple(row, "est", ("yaw", "pitch", "roll"))))
+                                 ypr=triple(row, "est", ("yaw", "pitch", "roll")), rot=rotation(row)))
     return cams
 
 
 CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
-                  "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll"]
+                  "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll",
+                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33"]

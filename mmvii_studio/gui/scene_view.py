@@ -1,12 +1,62 @@
-"""3D view of camera centres and GCPs (pyvista). Orientations come in phase 3."""
+"""3D view (pyvista): GPS camera positions, aligned cameras drawn as frusta, coded targets, GCPs.
+
+A row of check boxes shows or hides each layer, like Metashape's Show Cameras / Show Markers.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from .map_view import BAND_COLORS
 from ..bands import band_sort_key
+
+ALIGNED_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR = "#2a6fdb", "#ffb000", "#d62728", "#e8a400"
+# Layer name -> shown by default
+LAYERS = {"GPS positions": True, "Aligned cameras": True, "Coded targets": True, "GCPs": True}
+
+
+@dataclass
+class SceneCamera:
+    """An aligned camera: centre and camera-to-world rotation (columns = camera x right,
+    y down, z viewing direction), or rot None when only the centre is known."""
+    path: str
+    xyz: tuple[float, float, float]
+    rot: np.ndarray | None = None
+
+
+def frusta(cams: list[SceneCamera], size: tuple[float, float, float], depth: float):
+    """Line geometry for camera pyramids: apex at the centre, image rectangle `depth` in front,
+    and a small triangle on the image's top edge. size = (width, height, focal) in pixels."""
+    import pyvista as pv
+    w, h, f = size
+    pts, lines = [], []
+    for c in cams:
+        if c.rot is None:
+            continue
+        o = np.asarray(c.xyz, float)
+        k = len(pts)
+        pts.append(o)
+        for u, v in ((-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)):
+            pts.append(o + c.rot @ np.array([u / f, v / f, 1.0]) * depth)
+        pts.append(o + c.rot @ np.array([0.0, -0.75 * h / f, 1.0]) * depth)  # image y is down
+        lines += [2, k, k + 1, 2, k, k + 2, 2, k, k + 3, 2, k, k + 4,
+                  5, k + 1, k + 2, k + 3, k + 4, k + 1, 3, k + 1, k + 5, k + 2]
+    if not pts:
+        return None
+    return pv.PolyData(np.array(pts), lines=np.array(lines))
+
+
+def frustum_depth(centres: np.ndarray) -> float:
+    """Half the median distance to the nearest other camera, so neighbouring frusta don't overlap."""
+    if len(centres) < 2:
+        return 1.0
+    d = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
+    np.fill_diagonal(d, np.inf)
+    nn = d.min(axis=1)
+    return float(np.median(nn[np.isfinite(nn)])) * 0.5 or 1.0
 
 
 class SceneView(QWidget):
@@ -18,9 +68,29 @@ class SceneView(QWidget):
         self._lay.setContentsMargins(0, 0, 0, 0)
         self.plotter = None
         self._pending = None
+        self._actors: dict[str, list] = {name: [] for name in LAYERS}
+        self._highlight = None
+        self._selected: str | None = None
+        self.boxes: dict[str, QCheckBox] = {}
+        bar = QHBoxLayout()
+        bar.setContentsMargins(6, 4, 6, 0)
+        bar.addWidget(QLabel("Show:"))
+        for name, on in LAYERS.items():
+            cb = QCheckBox(name)
+            cb.setChecked(on)
+            cb.toggled.connect(lambda checked, name=name: self._toggle(name, checked))
+            self.boxes[name] = cb
+            bar.addWidget(cb)
+        bar.addStretch(1)
+        self._lay.addLayout(bar)
         self.note = QLabel()
         self.note.setWordWrap(True)
         self._lay.addWidget(self.note)
+        self._cams: dict[str, SceneCamera] = {}
+        self._gps: dict[str, tuple] = {}
+        self._size = None
+        self._depth = 1.0
+        self._origin = np.zeros(3)
 
     def ensure_plotter(self):
         if self.plotter is not None:
@@ -33,33 +103,91 @@ class SceneView(QWidget):
             self.note.setText(f"3D view unavailable: {e}")
             return
         if self._pending:
-            self.set_data(*self._pending)
+            self.set_data(*self._pending[0], **self._pending[1])
 
-    def set_data(self, cams, gcps, note: str = ""):
-        """cams: list of (band, x, y, z); gcps: list of (name, x, y, z)."""
+    def set_data(self, cams, gcps, note: str = "", aligned: list[SceneCamera] | None = None,
+                 image_size: tuple[float, float, float] | None = None, targets=None):
+        """cams: (band, x, y, z, path) GPS positions; gcps / targets: (name, x, y, z);
+        aligned: Metashape's cameras; image_size: (width, height, focal) in pixels for frusta."""
+        aligned, targets = aligned or [], targets or []
         self.note.setText(note)
-        self._pending = (cams, gcps, note)
+        self._pending = ((cams, gcps, note), {"aligned": aligned, "image_size": image_size, "targets": targets})
+        for name in LAYERS:  # disable boxes for empty layers
+            n = {"GPS positions": len(cams), "Aligned cameras": len(aligned),
+                 "Coded targets": len(targets), "GCPs": len(gcps)}[name]
+            self.boxes[name].setEnabled(n > 0)
+            self.boxes[name].setText(f"{name} ({n})" if n else name)
         if self.plotter is None:
             return
         p = self.plotter
         p.clear()
-        pts_all = []
-        origin = None
-        allxyz = [c[1:] for c in cams] + [g[1:] for g in gcps]
-        if allxyz:
-            origin = np.array(allxyz, dtype=float).mean(axis=0)
+        self._actors = {name: [] for name in LAYERS}
+        self._highlight = None
+        allxyz = [c[1:4] for c in cams] + [g[1:] for g in gcps] + [a.xyz for a in aligned] + [t[1:] for t in targets]
+        self._origin = np.array(allxyz, dtype=float).mean(axis=0) if allxyz else np.zeros(3)
+        o = self._origin
+        self._gps = {c[4]: c for c in cams}
+        self._cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in aligned}
+        self._size = image_size
+
         for band in sorted({c[0] for c in cams}, key=band_sort_key):
-            xyz = np.array([c[1:] for c in cams if c[0] == band], dtype=float) - origin
-            pts_all.append(xyz)
-            p.add_points(xyz, color=BAND_COLORS.get(band, "#555555"), point_size=8,
-                         render_points_as_spheres=True, label=band)
-        if gcps:
-            xyz = np.array([g[1:] for g in gcps], dtype=float) - origin
-            pts_all.append(xyz)
-            p.add_points(xyz, color="#e8a400", point_size=14, render_points_as_spheres=True, label="GCP")
-            p.add_point_labels(xyz, [g[0] for g in gcps], font_size=10, point_size=1,
-                               shape_opacity=0.3, always_visible=True)
-        if pts_all:
+            xyz = np.array([c[1:4] for c in cams if c[0] == band], dtype=float) - o
+            self._add("GPS positions", p.add_points(xyz, color=BAND_COLORS.get(band, "#555555"), point_size=8,
+                                                     render_points_as_spheres=True, label=f"GPS {band}"))
+        if aligned:
+            centres = np.array([c.xyz for c in self._cams.values()], dtype=float)
+            self._depth = frustum_depth(centres)
+            self._add("Aligned cameras", p.add_points(centres, color=ALIGNED_COLOR, point_size=5,
+                                                       render_points_as_spheres=True, label="Aligned cameras"))
+            mesh = frusta(list(self._cams.values()), image_size, self._depth) if image_size else None
+            if mesh is not None:
+                self._add("Aligned cameras", p.add_mesh(mesh, color=ALIGNED_COLOR, line_width=1.5))
+        for layer, pts, color, size in (("Coded targets", targets, TARGET_COLOR, 12), ("GCPs", gcps, GCP_COLOR, 14)):
+            if pts:
+                xyz = np.array([g[1:] for g in pts], dtype=float) - o
+                self._add(layer, p.add_points(xyz, color=color, point_size=size,
+                                              render_points_as_spheres=True, label=layer))
+                self._add(layer, p.add_point_labels(xyz, [g[0] for g in pts], font_size=10, point_size=1,
+                                                    shape_opacity=0.3, always_visible=True))
+        if allxyz:
             p.add_legend(bcolor=None, face="circle")
             p.show_grid(xtitle="X - x0", ytitle="Y - y0", ztitle="Z - z0")
+        for name, cb in self.boxes.items():
+            self._toggle(name, cb.isChecked(), render=False)
+        self.select(self._selected, render=False)
         p.reset_camera()
+
+    def _add(self, layer: str, actor):
+        self._actors[layer].append(actor)
+
+    def _toggle(self, name: str, on: bool, render: bool = True):
+        for a in self._actors.get(name, []):
+            a.SetVisibility(on)
+        if name == "Aligned cameras":
+            self.select(self._selected, render=False)
+        if render and self.plotter is not None:
+            self.plotter.render()
+
+    def select(self, path: str | None, render: bool = True):
+        """Highlight one image: its frustum (or aligned centre), else its GPS position."""
+        self._selected = path
+        p = self.plotter
+        if p is None:
+            return
+        if self._highlight is not None:
+            p.remove_actor(self._highlight, render=False)
+            self._highlight = None
+        cam = self._cams.get(path)
+        if cam is not None and self.boxes["Aligned cameras"].isChecked():
+            mesh = frusta([cam], self._size, self._depth * 1.3) if self._size and cam.rot is not None else None
+            if mesh is not None:
+                self._highlight = p.add_mesh(mesh, color=SELECTED_COLOR, line_width=4, reset_camera=False)
+            else:
+                self._highlight = p.add_points(np.array([cam.xyz]), color=SELECTED_COLOR, point_size=14,
+                                               render_points_as_spheres=True, reset_camera=False)
+        elif path in self._gps and self.boxes["GPS positions"].isChecked():
+            xyz = np.array([self._gps[path][1:4]], dtype=float) - self._origin
+            self._highlight = p.add_points(xyz, color=SELECTED_COLOR, point_size=14,
+                                           render_points_as_spheres=True, reset_camera=False)
+        if render:
+            p.render()

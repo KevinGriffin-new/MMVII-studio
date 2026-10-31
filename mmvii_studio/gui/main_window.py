@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 from pyproj import CRS, Transformer
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QAction, QKeySequence
@@ -21,7 +22,7 @@ from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
 from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, start_worker
-from .scene_view import SceneView
+from .scene_view import SceneCamera, SceneView
 
 ALL_BANDS = "All bands"
 
@@ -330,7 +331,7 @@ class MainWindow(QMainWindow):
         if self.band_filter.currentText() != band:
             self.band_filter.setCurrentText(band)  # refresh_views loads the result
         else:
-            self._load_metashape(band)
+            self.refresh_views()  # table, and cameras in the 3D view
         self.tabs.setCurrentIndex(self.tabs.count() - 1)
         self._update_actions()
 
@@ -475,8 +476,8 @@ class MainWindow(QMainWindow):
 
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
         self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "")
-        self._update_scene(gps, pos, crs, scene_gcps)
         self._load_metashape(band)
+        self._update_scene(gps, pos, crs, scene_gcps)
         n_gcp = len(map_gcps)
         self.status_label.setText(f"{p.root}  |  {crs.name}  |  {len(p.images)} images, "
                                   f"{len(p.captures)} captures  |  {n_gcp} GCPs")
@@ -494,8 +495,31 @@ class MainWindow(QMainWindow):
             else:
                 tr = Transformer.from_crs(src, crs, always_xy=True)
                 heights = [tr.transform(im.lon, im.lat, h)[2] for im, h in zip(gps, heights)]
-        cams = [(im.band, *pos[im.path], h) for im, h in zip(gps, heights)]
-        self.scene_view.set_data(cams, scene_gcps, note)
+        cams = [(im.band, *pos[im.path], h, im.path) for im, h in zip(gps, heights)]
+
+        # Metashape's aligned cameras and coded targets (Show Cameras / Show Markers)
+        aligned, targets, size = [], [], None
+        res = self.ms_result
+        if res is not None:
+            aligned = [SceneCamera(c.path, c.est, None if c.rot is None else np.array(c.rot).reshape(3, 3))
+                       for c in res.cameras if c.aligned and c.est is not None]
+            targets = [(m.label, *m.position) for m in res.markers if m.position is not None]
+            sensors = res.info.get("sensors") or []
+            if sensors and sensors[0].get("f_px"):
+                size = (sensors[0]["width"], sensors[0]["height"], sensors[0]["f_px"])
+            if aligned and all(a.rot is None for a in aligned):
+                note += (" " if note else "") + ("This Metashape result has no camera orientations: aligned "
+                                                 "cameras show as points. Run the alignment again to see frusta.")
+            if res.info.get("local_frame"):
+                # Metashape worked in its own frame: GPS positions and GCPs would not line up.
+                cams, scene_gcps = [], []
+                note += (" " if note else "") + ("Metashape local frame" + (", scaled by scale bars" if res.scalebars
+                                                                          else ", not to scale") + ".")
+            elif res.info.get("crs") != ms.metashape_crs(crs):
+                note += (" " if note else "") + (f"Metashape result is in {res.info.get('crs_name')}, not "
+                                                 f"{crs.name}: aligned cameras and targets not shown.")
+                aligned, targets = [], []
+        self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets)
 
     def _tab_changed(self, idx):
         if self.tabs.widget(idx) is self.scene_view:
@@ -508,6 +532,7 @@ class MainWindow(QMainWindow):
             first = self.images_table.item(items[0].row(), 0)
             path = first.data(Qt.ItemDataRole.UserRole)
         self.map_view.select(path)
+        self.scene_view.select(path)
 
     def select_image(self, path: str):
         for r in range(self.images_table.rowCount()):

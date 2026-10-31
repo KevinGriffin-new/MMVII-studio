@@ -20,7 +20,8 @@ import traceback
 import Metashape
 
 CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
-                  "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll"]
+                  "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll",
+                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33"]
 
 
 class Log:
@@ -60,21 +61,29 @@ def fmt(v):
     return "" if v is None else repr(float(v))
 
 
+def rows(R):
+    return [R[i, j] for i in range(3) for j in range(3)]
+
+
 def estimated_pose(chunk, cam):
-    """(x, y, z) in chunk.crs and (yaw, pitch, roll) in degrees, or local coordinates if the
-    chunk is not georeferenced."""
+    """Centre in chunk.crs (or the local frame if not georeferenced), (yaw, pitch, roll) in
+    degrees (georeferenced only), and the camera-to-world rotation as 9 row-major values: its
+    columns are the camera's x (right), y (down) and z (viewing) axes in east/north/up axes,
+    or in the local frame's axes."""
     if cam.transform is None:
-        return None, None
+        return None, None, None
     T = chunk.transform.matrix
     if T is None or chunk.crs is None:  # local frame (no references); metric once scale bars are set
         c = to_world(chunk, cam.center)
-        return (c.x, c.y, c.z), None
+        R = (T * cam.transform).rotation() if T is not None else cam.transform.rotation()
+        return (c.x, c.y, c.z), None, rows(R)
     c = T.mulp(cam.center)
     p = chunk.crs.project(c)
     m = chunk.crs.localframe(c)
+    Rc = (m * T * cam.transform).rotation()
     R = (m * T * cam.transform * Metashape.Matrix().Diag([1, -1, -1, 1])).rotation()
     ypr = Metashape.utils.mat2ypr(R)
-    return (p.x, p.y, p.z), (ypr.x, ypr.y, ypr.z)
+    return (p.x, p.y, p.z), (ypr.x, ypr.y, ypr.z), rows(Rc)
 
 
 CIRCULAR = ["CircularTarget12bit", "CircularTarget14bit", "CircularTarget16bit", "CircularTarget20bit"]
@@ -247,13 +256,14 @@ def run(job, out, log, result):
         w.writerow(CAMERA_COLUMNS)
         for cam in chunk.cameras:
             ref = cam.reference.location
-            est, ypr = estimated_pose(chunk, cam)
+            est, ypr, rot = estimated_pose(chunk, cam)
             path = rel_of.get(norm(cam.photo.path), cam.photo.path) if cam.photo else ""
             w.writerow([cam.label, path, int(cam.enabled), int(cam.transform is not None),
                         fmt(quality.get(cam.key))]
                        + [fmt(v) for v in (ref if ref is not None else (None,) * 3)]
                        + [fmt(v) for v in (est or (None,) * 3)]
-                       + [fmt(v) for v in (ypr or (None,) * 3)])
+                       + [fmt(v) for v in (ypr or (None,) * 3)]
+                       + [fmt(v) for v in (rot or (None,) * 9)])
 
     export("cameras.xml", lambda p: chunk.exportCameras(p, format=Metashape.CamerasFormatXML))
     for i, sensor in enumerate(chunk.sensors):
