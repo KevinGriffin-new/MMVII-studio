@@ -16,9 +16,9 @@ doing the photogrammetry. Studio runs the `MMVII` binary and displays what it wr
 | Convert reference / set CRS (EPSG:6653) | *Project ▸ Coordinate system…* (empty = UTM zone of the GPS positions) |
 | Import Reference (CSV, start at row 2) | *Import ▸ Ground control points…*: column roles, header rows, GCP CRS, accuracy. Runs `MMVII ImportGCP` and converts to the project CRS when needed |
 | Geoids (ch. 1.1) | The **3D** tab warns when PROJ is missing the geoid grid needed for heights |
-| Camera calibration info | **Cameras** tab: one row per camera model, band and image size |
+| Camera calibration info | **Cameras & lenses** tab: one row per camera model, band and image size. For the selected row: sensor size, focal length, field of view, ground sampling distance and image footprint at a flying height (from DJI's relative altitude or the GPS altitudes, editable), the spectral band (XMP, or the book's RedEdge-M table), and the nominal (EXIF), factory (MicaSense / DJI XMP) and Metashape calibrations side by side with their radial distortion curves |
 
-Not yet available: marker placement in images, alignment and bundle adjustment, camera
+Not yet available with MMVII (Metashape does them, see below): marker placement in images, alignment and bundle adjustment, camera
 calibration estimation, dense cloud, DEM, orthomosaic.
 
 ## Metashape reference
@@ -31,7 +31,10 @@ licensed Metashape installed:
 | Estimate Image Quality, Convert reference, Align Photos (Fig. 6), Optimize Cameras | *Metashape ▸ Align photos (reference)…*: one band at a time, the book's settings by default |
 | Reference pane, estimated values | **Metashape** tab: estimated position and yaw/pitch/roll of each image, and its distance to the GPS position |
 | Detect Markers, scale bars, Update / Optimize (close-range labs) | Same dialog: *Coded targets* (circular 12–20 bit, or Auto) and *Scale bars*, one per line as `1 2 3.672` (target 1 to target 2, metres). Marker reprojection errors and given vs estimated scale-bar lengths show in the **Metashape** tab and go to `markers.csv` / `scalebars.csv`. Photos without GPS stay in Metashape's local frame, metric once scaled |
-| Show Cameras / Show Markers (Model view) | **3D** tab: *Show* check boxes for GPS positions, aligned cameras (drawn as frusta: image rectangle, top edge marked), coded targets and GCPs. The image selected in the table is highlighted |
+| Show Cameras / Show Markers (Model view) | **3D** tab: *Show* check boxes for GPS positions, aligned cameras (drawn as frusta: image rectangle, top edge marked), coded targets, GCPs and the dense cloud. The image selected in the table is highlighted |
+| Each band in its own chunk, or all bands at once | The Align dialog's *Images* list has each band, and **Multispectral** when there are two or more non-RGB bands: complete captures are added as one multi-camera system (`MultiplaneLayout`, bands in the order Blue, Green, Red, RedEdge, NIR), so the cloud and orthomosaic carry every band. Its result shows under *All bands* |
+| Build Dense Cloud, Filter (ch. 2.1), Build DEM, Classify Ground Points (2.2), Build Orthomosaic (2.3), Export Dense Cloud to LAS (3.1), Export Orthomosaic to GeoTIFF and Google Earth (3.2) | *Metashape ▸ Build products…* on the shown alignment: depth-map quality and filtering, a confidence filter, DSM, DTM (ground class), orthomosaic on the DSM; for a multispectral rig also reflectance calibration (panels, sun sensor) and NDVI. Writes into `Metashape-Reference/<band>/Products/` |
+| Ortho view of the DEM and orthomosaic | **Products** tab: DSM / DTM with hillshade, the orthomosaic in natural colour, colour infrared, NDVI or one band, and the NDVI raster, from preview GeoTIFFs. The **3D** tab draws up to 1.5 M points of the dense cloud: natural colour, or NDVI for a multispectral rig |
 | — | *Metashape ▸ Compare with MMVII orientation…*: per-image centre differences against an `MMVII-PhgrProj/Ori/<name>` folder, raw and after a best-fit similarity transform |
 
 Studio writes a job file, runs `metashape -r mmvii_studio/metashape_jobs/align.py job.json`,
@@ -39,6 +42,14 @@ and reads back what the script writes into `Metashape-Reference/<band>/` in the 
 `cameras.csv` (Studio's table), `cameras.xml` and `calibration-N.xml` (Metashape XML),
 `reference.csv`, `report.pdf`, `project.psx` and `result.json` (version, settings, counts,
 timings).
+
+*Build products* runs `products.py` on that `project.psx` and saves the products into it. Its
+`Products/` folder holds `cloud.las`, `cloud.ply` (all bands, for Studio), `dsm.tif`, `dtm.tif`,
+`orthomosaic.tif`, `ndvi.tif` (Deflate, tiled BigTIFF with overviews), a `*_preview.tif` of each
+(at most 2048 pixels a side), `orthomosaic.kmz`, `report.pdf` and its own `result.json`. DEMs
+use -32767 for no data. NDVI is `(NIR - Red) / (NIR + Red)` over B1..Bn in the rig's band order;
+without reflectance calibration it is computed from raw values. On the Mac's demo licence,
+depth maps and the dense cloud build but DEMs and every export need a licence.
 
 - Studio looks for Metashape in `$METASHAPE_EXE`, then on `PATH`, then in the default install
   folders.

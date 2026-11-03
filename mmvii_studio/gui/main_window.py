@@ -15,16 +15,21 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
 
 from .. import compare as cmpmod
 from .. import gcp as gcpmod
+from .. import geodata
+from .. import lens as lensmod
 from .. import metashape as ms
 from .. import mmvii
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
+from .lens_view import LensView
 from .map_view import MapCamera, MapGCP, MapView
-from .metashape_dialog import AlignDialog, AlignWorker, start_worker
+from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
+from .products_view import ProductsView
 from .scene_view import SceneCamera, SceneView
 
-ALL_BANDS = "All bands"
+ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
+CLOUD_POINTS = 1_500_000  # points of a dense cloud drawn in the 3D view
 
 
 def _fmt(v, nd=3):
@@ -90,11 +95,10 @@ class MainWindow(QMainWindow):
         self.map_view = MapView()
         self.map_view.imageClicked.connect(self.select_image)
         self.scene_view = SceneView()
-        self.cameras_table = _table(["Make", "Model", "Band", "Width", "Height", "Focal (mm)",
-                                     "35 mm equiv.", "Pixel (µm)", "Images"])
+        self.lens_view = LensView()
         self.tabs.addTab(self.map_view, "Map")
         self.tabs.addTab(self.scene_view, "3D")
-        self.tabs.addTab(self.cameras_table, "Cameras")
+        self.tabs.addTab(self.lens_view, "Cameras && lenses")
         # Metashape reference: estimated poses, and their differences to GPS and to MMVII
         self.ms_summary = QLabel("No Metashape result for this band. Metashape ▸ Align photos runs one.")
         self.ms_summary.setWordWrap(True)
@@ -104,7 +108,12 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.addWidget(self.ms_summary)
         lay.addWidget(self.ms_table)
+        self.ms_tab = w
         self.tabs.addTab(w, "Metashape")
+        self.products_view = ProductsView()
+        self.tabs.addTab(self.products_view, "Products")
+        self.ms_products: ms.ProductsResult | None = None
+        self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
         self.ms_comparison: cmpmod.Comparison | None = None
         self.ms_worker: AlignWorker | None = None
@@ -170,6 +179,8 @@ class MainWindow(QMainWindow):
 
         m = self.menuBar().addMenu("&Metashape")
         self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
+        self.act_ms_products = self._action(m, "Build &products (dense cloud, DEM, orthomosaic)…",
+                                            self.metashape_products)
         self.act_ms_cancel = self._action(m, "&Cancel run", self.metashape_cancel)
         m.addSeparator()
         self.act_ms_compare = self._action(m, "Compare with &MMVII orientation…", self.metashape_compare)
@@ -200,6 +211,8 @@ class MainWindow(QMainWindow):
         self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
         self.act_ms_cancel.setEnabled(running)
         self.act_ms_compare.setEnabled(self.ms_result is not None)
+        self.act_ms_products.setEnabled(self.ms_result is not None and not running
+                                        and (self.ms_result.out_dir / "project.psx").is_file())
 
     def append_log(self, text: str):
         self.log.appendPlainText(text.rstrip())
@@ -292,21 +305,61 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Metashape", "Scan the images first.")
             return
         crs = p.effective_crs()
-        dlg = AlignDialog(p.bands, self.band_filter.currentText(), p.root, crs.name, self)
+        rig = ms.rig_bands(p.bands)
+        current = ms.MULTISPECTRAL if self.band_filter.currentText() == ALL_BANDS else self.band_filter.currentText()
+        dlg = AlignDialog(p.bands, current, p.root, crs.name, self, rig=rig)
         if not dlg.exec():
             return
         band = dlg.band.currentText()
-        images = [im.path for im in p.images if im.band == band]
-        self.append_log(f"Metashape: aligning {len(images)} {band} images…")
+        extra = {}
+        if band == ms.MULTISPECTRAL:
+            images, _, skipped = ms.rig_images(p.captures, rig)
+            extra["rig"] = rig
+            self.append_log(f"Metashape: aligning {len(images) // len(rig)} captures of {', '.join(rig)} "
+                            "as one multi-camera system…")
+            if skipped:
+                self.append_log(f"  skipped {len(skipped)} incomplete captures: {', '.join(skipped[:10])}"
+                                + (" …" if len(skipped) > 10 else ""))
+        else:
+            images = [im.path for im in p.images if im.band == band]
+            self.append_log(f"Metashape: aligning {len(images)} {band} images…")
+        self._start_metashape(AlignWorker(root=p.root, images=images, crs=crs, label=band,
+                                          out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings(),
+                                          scalebars=dlg.scale_bars(), **extra), self._metashape_done)
+
+    def _start_metashape(self, worker: AlignWorker, done):
         # Keep the worker referenced after it finishes: its thread may still be unwinding.
-        self.ms_worker = AlignWorker(root=p.root, images=images, crs=crs, label=band,
-                                     out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings(),
-                                     scalebars=dlg.scale_bars())
-        self.ms_worker.log.connect(self._metashape_log)
-        self.ms_worker.finished.connect(self._metashape_done)  # bound slots run in the GUI thread
-        self.ms_worker.failed.connect(self._metashape_failed)
+        self.ms_worker = worker
+        worker.log.connect(self._metashape_log)
+        worker.finished.connect(done)  # bound slots run in the GUI thread
+        worker.failed.connect(self._metashape_failed)
         self.ms_running = True
-        start_worker(self.ms_worker, self)
+        start_worker(worker, self)
+        self._update_actions()
+
+    def metashape_products(self):
+        res = self.ms_result
+        i = res.info
+        label = i.get("label") or res.out_dir.name
+        dlg = ProductsDialog(label, res.out_dir, bool(i.get("bands")),
+                             i.get("georeferenced", not i.get("local_frame", False)), self)
+        if not dlg.exec():
+            return
+        self.append_log(f"Metashape: building products from the {label} alignment…")
+        self._start_metashape(AlignWorker(ms.build_products, align_dir=res.out_dir, settings=dlg.settings(),
+                                          bands=i.get("bands") or []), self._products_done)
+
+    def _products_done(self, res: ms.ProductsResult):
+        self.ms_running = False
+        i = res.info
+        self.append_log(f"Metashape {i.get('metashape_version')}: products in {i.get('total_s')} s → {res.out_dir}")
+        for p in res.products:
+            self.append_log(f"  {p.name}: {', '.join(p.files.values()) or 'no files'}")
+        for w in i.get("warnings", []):
+            self.append_log(f"  warning: {w}")
+        self.statusBar().clearMessage()
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.products_view)
         self._update_actions()
 
     def _metashape_log(self, line: str):
@@ -328,11 +381,12 @@ class MainWindow(QMainWindow):
         for w in i.get("warnings", []):
             self.append_log(f"  warning: {w}")
         self.statusBar().clearMessage()
-        if self.band_filter.currentText() != band:
-            self.band_filter.setCurrentText(band)  # refresh_views loads the result
+        shown = ALL_BANDS if band == ms.MULTISPECTRAL else band
+        if self.band_filter.currentText() != shown:
+            self.band_filter.setCurrentText(shown)  # refresh_views loads the result
         else:
             self.refresh_views()  # table, and cameras in the 3D view
-        self.tabs.setCurrentIndex(self.tabs.count() - 1)
+        self.tabs.setCurrentWidget(self.ms_tab)
         self._update_actions()
 
     def _metashape_failed(self, message: str, log: str):
@@ -370,7 +424,9 @@ class MainWindow(QMainWindow):
         self._fill_metashape()
 
     def _load_metashape(self, band: str):
-        out = ms.band_out_dir(self.project.root, band) if band and band != ALL_BANDS else None
+        if band == ALL_BANDS:
+            band = ms.MULTISPECTRAL
+        out = ms.band_out_dir(self.project.root, band) if band else None
         prev = self.ms_result.out_dir if self.ms_result else None
         try:
             self.ms_result = ms.read_result(out) if out and ms.has_result(out) else None
@@ -379,20 +435,37 @@ class MainWindow(QMainWindow):
             self.ms_result = None
         if (self.ms_result.out_dir if self.ms_result else None) != prev:
             self.ms_comparison = None
+        self.ms_products = None
+        if self.ms_result is not None and ms.has_products(ms.products_dir(out)):
+            try:
+                self.ms_products = ms.read_products(ms.products_dir(out))
+            except (OSError, ValueError, KeyError) as e:
+                self.append_log(f"Cannot read Metashape products in {ms.products_dir(out)}: {e}")
+        hcrs = horizontal(self.project.effective_crs())
+        unit = hcrs.axis_info[0].unit_name if hcrs.axis_info else "metre"
+        self.products_view.set_result(self.ms_products, {"metre": "m", "US survey foot": "ftUS", "foot": "ft"}.get(unit, unit))
+        sensors = (self.ms_result.info.get("sensors") or []) if self.ms_result else []
+        self.lens_view.set_metashape(band if self.ms_result else "",
+                                     lensmod.calibration_files(out, sensors) if self.ms_result else [])
         self._fill_metashape()
         self._update_actions()
 
     def _fill_metashape(self):
         res = self.ms_result
         if res is None:
-            self.ms_summary.setText("No Metashape result for this band. Metashape ▸ Align photos runs one.")
+            self.ms_summary.setText("No Metashape result for this band. Metashape ▸ Align photos runs one"
+                                    + (f" ({ms.MULTISPECTRAL} for {ALL_BANDS})." if self.band_filter.currentText()
+                                       == ALL_BANDS else "."))
             _fill(self.ms_table, [])
             return
         i = res.info
         errs = sorted(c.gps_error for c in res.cameras if c.gps_error is not None)
+        unit = "captures" if i.get("bands") else "images"
         text = (f"Metashape {i.get('metashape_version')}, {i.get('crs_name')}: {res.n_aligned} of "
-                f"{len(res.cameras)} images aligned, {i.get('tie_points', 0)} tie points, "
+                f"{len(res.cameras)} {unit} aligned, {i.get('tie_points', 0)} tie points, "
                 f"{i.get('total_s')} s.")
+        if i.get("bands"):
+            text += f" Multi-camera system: {', '.join(i['bands'])}."
         if errs:
             text += f" Estimated vs GPS position: median {errs[len(errs) // 2]:.2f}, max {errs[-1]:.2f}."
         if i.get("local_frame"):
@@ -432,12 +505,7 @@ class MainWindow(QMainWindow):
         default = cur if cur in bands or cur == ALL_BANDS else (bands[0] if bands else "")
         self.band_filter.setCurrentText(default)
         self.band_filter.blockSignals(False)
-        # "—" = not in the image metadata (e.g. early MicaSense firmware writes no Make/Model)
-        _fill(self.cameras_table, [[v if v not in (None, "") else "—" for v in
-                                    [c["make"], c["model"], c["band"], c["width"], c["height"],
-                                     c["focal_mm"], c["focal_35mm"],
-                                     round(c["pixel_size_mm"] * 1000, 2) if c["pixel_size_mm"] else None,
-                                     c["count"]]] for c in (p.cameras_summary() if p else [])])
+        self.lens_view.set_cameras(p.root if p else None, p.cameras_summary() if p else [])
         self.refresh_views()
 
     def refresh_views(self):
@@ -519,7 +587,30 @@ class MainWindow(QMainWindow):
                 note += (" " if note else "") + (f"Metashape result is in {res.info.get('crs_name')}, not "
                                                  f"{crs.name}: aligned cameras and targets not shown.")
                 aligned, targets = [], []
-        self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets)
+        cloud = None
+        if self.ms_products is not None and (aligned or res.info.get("local_frame")):
+            cloud, cloud_note = self._load_cloud(self.ms_products)
+            note += (" " if note and cloud_note else "") + cloud_note
+        self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets,
+                                 cloud=cloud)
+
+    def _load_cloud(self, prods: ms.ProductsResult):
+        """(xyz, rgb) of a subsample of the dense cloud, and a note on its colours."""
+        p = prods.get("Point cloud")
+        path = p.path(prods.out_dir, "ply") if p else None
+        if path is None or not path.is_file():
+            return None, ""
+        key = (path, path.stat().st_mtime)
+        if self._cloud_cache is None or self._cloud_cache[:2] != key:
+            try:
+                self._cloud_cache = (*key, geodata.read_ply(path, CLOUD_POINTS))
+            except (OSError, ValueError) as e:
+                self.append_log(f"Cannot read {path}: {e}")
+                return None, ""
+        pc = self._cloud_cache[2]
+        rgb, how = geodata.cloud_colours(pc, p.info.get("bands") or [])
+        shown = f"{len(pc.xyz):,} of {pc.total:,}" if len(pc.xyz) < pc.total else f"{pc.total:,}"
+        return (pc.xyz, rgb), f"Dense cloud: {shown} points, {how}."
 
     def _tab_changed(self, idx):
         if self.tabs.widget(idx) is self.scene_view:

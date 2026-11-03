@@ -11,6 +11,9 @@ script wrote into the job's output folder:
   markers.csv    detected coded targets and their reprojection errors (with detect_targets)
   scalebars.csv  given and estimated scale-bar lengths
 
+Build products (point cloud, DEM, orthomosaic) reopens the alignment's project.psx and writes
+into its Products/ subfolder, with its own job.json, log and result.json.
+
 `-platform offscreen` does not run scripts on Windows (the run exits with no output), so
 Metashape briefly shows its window. Each run takes a seat of a floating licence while it lasts.
 """
@@ -26,6 +29,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
+
+from .bands import band_sort_key
 
 JOBS = Path(__file__).with_name("metashape_jobs")
 OUT_DIR = "Metashape-Reference"  # under the project root; skipped by the image scan
@@ -57,6 +62,9 @@ class MetashapeError(RuntimeError):
         super().__init__(message)
         self.log = log
 
+
+MULTISPECTRAL = "Multispectral"  # label and folder of an alignment of all bands as one camera rig
+PRODUCTS = "Products"  # products subfolder of an alignment folder
 
 # Accuracy names of the Align Photos dialog -> matchPhotos(downscale=...)
 ACCURACY = {"Highest": 0, "High": 1, "Medium": 2, "Low": 4, "Lowest": 8}
@@ -246,13 +254,34 @@ def band_out_dir(root: Path, band: str) -> Path:
     return Path(root) / OUT_DIR / (band or "All")
 
 
+def rig_bands(bands: list[str]) -> list[str]:
+    """Bands that form a multispectral rig: all but RGB (DJI's RGB camera is a separate lens), if
+    at least two are left. Ordered as bands.BAND_ORDER, which fixes B1..Bn in Metashape formulas."""
+    rig = sorted((b for b in bands if b != "RGB"), key=band_sort_key)
+    return rig if len(rig) >= 2 else []
+
+
+def rig_images(captures, bands: list[str]) -> tuple[list[str], list[int], list[str]]:
+    """Image paths of complete captures, one capture after the other with bands in order, the
+    matching addPhotos filegroups, and the ids of the captures skipped for missing a band."""
+    paths, skipped = [], []
+    for cap, by_band in captures.items():
+        if all(b in by_band for b in bands):
+            paths += [by_band[b].path for b in bands]
+        else:
+            skipped.append(cap)
+    return paths, [len(bands)] * (len(paths) // len(bands)), skipped
+
+
 def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSettings | None = None,
-          label: str = "", scalebars: list[ScaleBar] | None = None, **kw) -> AlignResult:
+          label: str = "", scalebars: list[ScaleBar] | None = None, rig: list[str] | None = None,
+          **kw) -> AlignResult:
     """Align images (paths relative to root) in Metashape and export their poses into out_dir.
 
     crs is the pyproj CRS the camera references are converted to before alignment and the
     estimated centres are written in (the book's "Convert reference"). Scale bars need markers,
-    i.e. settings.detect_targets.
+    i.e. settings.detect_targets. With rig (band names), images come from rig_images and are
+    added as one multi-camera system, so products carry every band.
     """
     if not images:
         raise ValueError("No images to align")
@@ -263,6 +292,10 @@ def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSett
     job = {"task": "align", "label": label, "root": str(root), "images": list(images),
            "crs": metashape_crs(crs), "crs_name": crs.name, "settings": settings.to_job(),
            "scalebars": [asdict(s) for s in scalebars or []]}
+    if rig:
+        if len(images) % len(rig):
+            raise ValueError("Rig images must come in complete captures")
+        job.update(layout="multiplane", bands=list(rig), filegroups=[len(rig)] * (len(images) // len(rig)))
     run_job(JOBS / "align.py", job, out_dir, **kw)
     return read_result(out_dir)
 
@@ -322,3 +355,101 @@ def read_cameras_csv(path: Path) -> list[MSCamera]:
 CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
                   "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll",
                   "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33"]
+
+
+# ---------------- Products: point cloud, DEM, orthomosaic (the book's parts 2 and 3) ----------------
+
+# Quality names of the Build Dense Cloud dialog -> buildDepthMaps(downscale=...)
+QUALITY = {"Ultra high": 1, "High": 2, "Medium": 4, "Low": 8, "Lowest": 16}
+FILTERING = {"Mild": "MildFiltering", "Moderate": "ModerateFiltering", "Aggressive": "AggressiveFiltering",
+             "Disabled": "NoFiltering"}
+
+
+@dataclass
+class ProductSettings:
+    """Build Dense Cloud, Build DEM, Classify Ground Points, Build Orthomosaic and the exports.
+    The book (ch. 2.1-3.2) says: quality as high as the hardware allows, DEM from the dense cloud
+    with interpolation, orthomosaic on the DEM with mosaic blending, exports to LAS and GeoTIFF."""
+    quality: str = "High"
+    filtering: str = "Mild"
+    min_confidence: int = 0  # remove dense points seen in fewer depth maps; 0 = keep all
+    dsm: bool = True
+    dem_resolution: float = 0.0  # metres; 0 = Metashape's default
+    dtm: bool = False  # Classify Ground Points, then a DEM of the Ground class
+    ground_max_angle: float = 15.0
+    ground_max_distance: float = 1.0
+    ground_cell_size: float = 50.0
+    orthomosaic: bool = True
+    ortho_resolution: float = 0.0
+    refine_seamlines: bool = False
+    fill_holes: bool = True
+    reflectance: bool = False  # multispectral: reflectance panels and sun sensor
+    use_panels: bool = True
+    use_sun_sensor: bool = False
+    export_las: bool = True
+    export_kmz: bool = False  # Google Earth layer of the orthomosaic (NDVI for multispectral)
+    preview_size: int = 2048  # largest side of the preview rasters Studio displays
+
+    def to_job(self) -> dict:
+        d = asdict(self)
+        d["downscale"] = QUALITY[self.quality]
+        d["filter_mode"] = FILTERING[self.filtering]
+        return d
+
+
+@dataclass
+class Product:
+    """One output of a products run. Rasters have a small preview GeoTIFF for display."""
+    name: str  # "DSM", "DTM", "Orthomosaic", "NDVI", "Point cloud"
+    kind: str  # "dem", "ortho", "index", "cloud"
+    files: dict[str, str]  # role ("tif", "preview", "las", "ply", "kmz") -> file name in the products folder
+    info: dict = field(default_factory=dict)  # resolution, size, bands, points, ...
+
+    def path(self, out_dir: Path, role: str) -> Path | None:
+        name = self.files.get(role)
+        return Path(out_dir) / name if name else None
+
+
+@dataclass
+class ProductsResult:
+    out_dir: Path
+    info: dict = field(default_factory=dict)
+    products: list[Product] = field(default_factory=list)
+
+    def get(self, name: str) -> Product | None:
+        return next((p for p in self.products if p.name == name), None)
+
+
+def products_dir(align_dir: Path) -> Path:
+    return Path(align_dir) / PRODUCTS
+
+
+def build_products(align_dir: Path, settings: ProductSettings | None = None, bands: list[str] | None = None,
+                   **kw) -> ProductsResult:
+    """Build products from the alignment saved in align_dir/project.psx, into align_dir/Products.
+
+    bands: the rig's band order, for the NDVI formula (B1..Bn).
+    """
+    align_dir = Path(align_dir).resolve()
+    project = align_dir / "project.psx"
+    if not project.is_file():
+        raise FileNotFoundError(f"No Metashape project in {align_dir}: align the photos first")
+    settings = settings or ProductSettings()
+    out = products_dir(align_dir)
+    job = {"task": "products", "project": str(project), "settings": settings.to_job(), "bands": bands or []}
+    run_job(JOBS / "products.py", job, out, **kw)
+    return read_products(out)
+
+
+def read_products(out_dir: Path) -> ProductsResult:
+    info = json.loads((Path(out_dir) / RESULT).read_text())
+    prods = [Product(p["name"], p["kind"], p.get("files", {}), p.get("info", {})) for p in info.get("products", [])]
+    return ProductsResult(Path(out_dir), info, prods)
+
+
+def has_products(out_dir: Path) -> bool:
+    f = Path(out_dir) / RESULT
+    try:
+        return f.is_file() and json.loads(f.read_text()).get("ok", False)
+    except ValueError:
+        return False

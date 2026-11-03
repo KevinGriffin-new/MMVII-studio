@@ -3,7 +3,9 @@
     metashape -r align.py <out_dir>/job.json
 
 Follows the book's chapter 1.2: Estimate Image Quality, convert the camera reference to the
-project CRS, Align Photos, Optimize Cameras. Writes into the job's out_dir:
+project CRS, Align Photos, Optimize Cameras. With "layout": "multiplane" the images are added
+as one multi-camera system (one sensor per band, "filegroups" images per capture), so later
+products carry every band; cameras.csv then lists the master (first band) cameras. Writes into the job's out_dir:
 cameras.csv, cameras.xml, calibration-<sensor>.xml, reference.csv, report.pdf, project.psx,
 and result.json last (see mmvii_studio/metashape.py).
 
@@ -120,6 +122,18 @@ def add_scalebars(chunk, bars, result, log):
         log.write("Scale bar %s: %.4f m" % (sb.label, b["distance"]))
 
 
+def masters(chunk):
+    """The cameras that carry a pose: all of them, or the master plane of each rig capture."""
+    return [c for c in chunk.cameras if getattr(c, "master", None) is None or c.master.key == c.key]
+
+
+def sensor_bands(sensor):
+    try:
+        return [str(b) for b in sensor.bands]
+    except Exception:
+        return []
+
+
 def to_world(chunk, p):
     T = chunk.transform.matrix
     return T.mulp(p) if T is not None else p
@@ -186,8 +200,14 @@ def run(job, out, log, result):
     chunk.label = job.get("label") or "Studio"
     root = job["root"]
     rel_of = {norm(os.path.join(root, p)): p for p in job["images"]}
-    stage(result, log, "Add photos",
-          lambda cb: chunk.addPhotos([os.path.join(root, p) for p in job["images"]], progress=cb))
+    paths = [os.path.join(root, p) for p in job["images"]]
+    if job.get("layout") == "multiplane":
+        log.write("Multi-camera system: %s" % ", ".join(job.get("bands", [])))
+        stage(result, log, "Add photos", lambda cb: chunk.addPhotos(
+            paths, filegroups=job["filegroups"], layout=Metashape.MultiplaneLayout, progress=cb))
+        result["bands"] = job.get("bands", [])
+    else:
+        stage(result, log, "Add photos", lambda cb: chunk.addPhotos(paths, progress=cb))
 
     # Convert reference: GPS positions come in as WGS 84; express them in the project CRS.
     src, dst = chunk.crs, Metashape.CoordinateSystem(job["crs"])
@@ -224,7 +244,7 @@ def run(job, out, log, result):
         guided_matching=s["guided_matching"], reset_matches=True, progress=cb))
     stage(result, log, "Align cameras",
           lambda cb: chunk.alignCameras(adaptive_fitting=s["adaptive_fitting"], progress=cb))
-    n_aligned = sum(c.transform is not None for c in chunk.cameras)
+    n_aligned = sum(c.transform is not None for c in masters(chunk))
 
     if s.get("detect_targets"):
         detect_targets(chunk, s, result, log)
@@ -246,15 +266,15 @@ def run(job, out, log, result):
     export("project.psx", doc.save)
     export("markers.csv", lambda p: write_markers(chunk, out, result, log))
 
-    result.update({"images": len(chunk.cameras), "enabled": sum(c.enabled for c in chunk.cameras),
+    result.update({"images": len(masters(chunk)), "enabled": sum(c.enabled for c in masters(chunk)),
                    "aligned": n_aligned, "georeferenced": has_ref and chunk.transform.matrix is not None,
                    "tie_points": len(chunk.tie_points.points) if chunk.tie_points else 0})
-    log.write("Aligned %d of %d images" % (n_aligned, len(chunk.cameras)))
+    log.write("Aligned %d of %d images" % (n_aligned, len(masters(chunk))))
 
     with open(os.path.join(out, "cameras.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(CAMERA_COLUMNS)
-        for cam in chunk.cameras:
+        for cam in masters(chunk):
             ref = cam.reference.location
             est, ypr, rot = estimated_pose(chunk, cam)
             path = rel_of.get(norm(cam.photo.path), cam.photo.path) if cam.photo else ""
@@ -271,7 +291,7 @@ def run(job, out, log, result):
                lambda p, sensor=sensor: sensor.calibration.save(p, format=Metashape.CalibrationFormatXML))
     result["sensors"] = [{"label": sn.label, "width": sn.width, "height": sn.height,
                           "focal_length_mm": sn.focal_length, "pixel_size_mm": [sn.pixel_width, sn.pixel_height],
-                          "f_px": sn.calibration.f if sn.calibration else None}
+                          "f_px": sn.calibration.f if sn.calibration else None, "bands": sensor_bands(sn)}
                          for sn in chunk.sensors]
     export("reference.csv", lambda p: chunk.exportReference(
         p, format=Metashape.ReferenceFormatCSV, items=Metashape.ReferenceItemsCameras,

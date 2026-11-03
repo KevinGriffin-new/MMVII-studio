@@ -18,6 +18,7 @@ dependencies = [
     "Pillow>=10",
     "matplotlib>=3.7",
     "numpy>=1.24",
+    "tifffile>=2023.1",  # products: preview GeoTIFFs written by Metashape
 ]
 
 [project.optional-dependencies]

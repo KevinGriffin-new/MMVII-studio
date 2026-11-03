@@ -74,15 +74,25 @@ class Project:
         return group_captures(self.images)
 
     def cameras_summary(self) -> list[dict]:
-        """One row per distinct camera model / band / image size."""
+        """One row per distinct camera model / band / image size, with an example image and the
+        median DJI relative altitude and GPS altitude span (median - lowest) for coverage."""
         rows: dict[tuple, dict] = {}
         for im in self.images:
             key = (im.make, im.model, im.band, im.width, im.height, im.focal_mm)
             r = rows.setdefault(key, {"make": im.make, "model": im.model, "band": im.band,
                                       "width": im.width, "height": im.height, "focal_mm": im.focal_mm,
                                       "focal_35mm": im.focal_35mm, "pixel_size_mm": im.pixel_size_mm,
-                                      "count": 0})
+                                      "band_index": im.band_index, "example": im.path, "count": 0,
+                                      "_rel": [], "_alt": []})
             r["count"] += 1
+            if im.rel_alt is not None:
+                r["_rel"].append(im.rel_alt)
+            if im.alt is not None:
+                r["_alt"].append(im.alt)
+        for r in rows.values():
+            rel, alt = sorted(r.pop("_rel")), sorted(r.pop("_alt"))
+            r["rel_alt"] = rel[len(rel) // 2] if rel else None
+            r["alt_span"] = alt[len(alt) // 2] - alt[0] if alt else None
         return list(rows.values())
 
     # ---------- GCPs ----------

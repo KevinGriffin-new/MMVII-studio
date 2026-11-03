@@ -1,12 +1,14 @@
-"""Align Photos dialog (the book's Workflow ▸ Align Photos, Fig. 6) and the worker that runs it."""
+"""Align Photos (the book's Fig. 6) and Build Products (ch. 2.1-3.2) dialogs, and the worker that
+runs a Metashape job."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QLabel, QMessageBox, QPlainTextEdit, QSpinBox, QVBoxLayout)
+                               QFormLayout, QGroupBox, QLabel, QMessageBox, QPlainTextEdit, QSpinBox,
+                               QVBoxLayout)
 
 from .. import metashape as ms
 
@@ -17,14 +19,20 @@ TARGETS = {"Off": "", "Auto (circular 12/14/16/20 bit)": "auto", "Circular 12 bi
 
 
 class AlignDialog(QDialog):
-    def __init__(self, bands: list[str], current_band: str, root: Path, crs_name: str, parent=None):
+    def __init__(self, bands: list[str], current_band: str, root: Path, crs_name: str, parent=None,
+                 rig: list[str] | None = None):
+        """rig: bands that can be aligned together as one multispectral camera system."""
         super().__init__(parent)
         self.setWindowTitle("Metashape ▸ Align Photos (reference)")
         self.root = root
         d = ms.AlignSettings()
         self.band = QComboBox()
         self.band.addItems(bands)
-        if current_band in bands:
+        if rig:
+            self.band.addItem(ms.MULTISPECTRAL)
+            self.band.setItemData(self.band.count() - 1, f"All of {', '.join(rig)} as one multi-camera system: "
+                                  "products carry every band", Qt.ItemDataRole.ToolTipRole)
+        if current_band in bands or (rig and current_band == ms.MULTISPECTRAL):
             self.band.setCurrentText(current_band)
         self.accuracy = QComboBox()
         self.accuracy.addItems(list(ms.ACCURACY))
@@ -57,7 +65,7 @@ class AlignDialog(QDialog):
         self._update_out()
 
         form = QFormLayout()
-        form.addRow("Images", self.band)
+        form.addRow("Images (band)", self.band)
         form.addRow("Accuracy", self.accuracy)
         form.addRow("", self.generic)
         form.addRow("", self.reference)
@@ -109,14 +117,127 @@ class AlignDialog(QDialog):
         super().accept()
 
 
+class ProductsDialog(QDialog):
+    """Build Dense Cloud, Build DEM (DSM, DTM), Build Orthomosaic and exports, in one run."""
+
+    def __init__(self, label: str, align_dir: Path, multispectral: bool, georeferenced: bool, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Metashape ▸ Build products")
+        d = ms.ProductSettings()
+        self.quality = QComboBox()
+        self.quality.addItems(list(ms.QUALITY))
+        self.quality.setCurrentText(d.quality)
+        self.filtering = QComboBox()
+        self.filtering.addItems(list(ms.FILTERING))
+        self.filtering.setCurrentText(d.filtering)
+        self.confidence = QSpinBox(minimum=0, maximum=50, value=d.min_confidence)
+        self.confidence.setSpecialValueText("keep all")
+        self.dsm = QCheckBox("DSM: all points, interpolation enabled")
+        self.dsm.setChecked(d.dsm)
+        self.dem_res = QDoubleSpinBox(minimum=0, maximum=100, decimals=3, singleStep=0.01, value=d.dem_resolution,
+                                      suffix=" m")
+        self.dem_res.setSpecialValueText("default")
+        self.dtm = QCheckBox("DTM: Classify Ground Points, then a DEM of the ground class")
+        self.dtm.setChecked(d.dtm)
+        self.angle = QDoubleSpinBox(minimum=0, maximum=90, value=d.ground_max_angle, suffix=" °")
+        self.distance = QDoubleSpinBox(minimum=0, maximum=100, decimals=2, value=d.ground_max_distance, suffix=" m")
+        self.cell = QDoubleSpinBox(minimum=0.1, maximum=1000, value=d.ground_cell_size, suffix=" m")
+        for w in (self.angle, self.distance, self.cell):
+            w.setEnabled(d.dtm)
+            self.dtm.toggled.connect(w.setEnabled)
+        self.ortho = QCheckBox("Orthomosaic on the DSM, mosaic blending")
+        self.ortho.setChecked(d.orthomosaic)
+        self.ortho_res = QDoubleSpinBox(minimum=0, maximum=100, decimals=3, singleStep=0.01,
+                                        value=d.ortho_resolution, suffix=" m")
+        self.ortho_res.setSpecialValueText("default")
+        self.seamlines = QCheckBox("Refine seamlines")
+        self.seamlines.setChecked(d.refine_seamlines)
+        self.holes = QCheckBox("Enable hole filling")
+        self.holes.setChecked(d.fill_holes)
+        self.reflectance = QCheckBox("Calibrate reflectance")
+        self.reflectance.setChecked(multispectral)
+        self.panels = QCheckBox("Reflectance panels (QR-coded, located automatically)")
+        self.panels.setChecked(d.use_panels)
+        self.sun = QCheckBox("Sun sensor (irradiance in the image metadata)")
+        self.sun.setChecked(multispectral)
+        for w in (self.panels, self.sun):
+            w.setEnabled(multispectral)
+            self.reflectance.toggled.connect(w.setEnabled)
+        self.reflectance.setEnabled(multispectral)
+        self.las = QCheckBox("Dense cloud to LAS (ch. 3.1)")
+        self.las.setChecked(d.export_las)
+        self.kmz = QCheckBox("Orthomosaic to Google Earth KMZ" + (" (NDVI palette)" if multispectral else ""))
+        self.kmz.setChecked(d.export_kmz)
+        if not georeferenced:
+            for w in (self.dsm, self.dtm, self.ortho, self.kmz):
+                w.setChecked(False)
+                w.setEnabled(False)
+
+        cloud = QFormLayout()
+        cloud.addRow("Quality", self.quality)
+        cloud.addRow("Depth filtering", self.filtering)
+        cloud.addRow("Remove points with confidence below", self.confidence)
+        dem = QFormLayout()
+        dem.addRow(self.dsm)
+        dem.addRow(self.dtm)
+        dem.addRow("   Max angle", self.angle)
+        dem.addRow("   Max distance", self.distance)
+        dem.addRow("   Cell size", self.cell)
+        dem.addRow("Resolution", self.dem_res)
+        ortho = QFormLayout()
+        ortho.addRow(self.ortho)
+        ortho.addRow("Pixel size", self.ortho_res)
+        ortho.addRow(self.seamlines)
+        ortho.addRow(self.holes)
+        ms_form = QFormLayout()
+        ms_form.addRow(self.reflectance)
+        ms_form.addRow(self.panels)
+        ms_form.addRow(self.sun)
+        exp = QFormLayout()
+        exp.addRow(self.las)
+        exp.addRow(self.kmz)
+        exp.addRow(QLabel("GeoTIFFs of the DEMs, orthomosaic" + (" and NDVI" if multispectral else "")
+                          + " are always written."))
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Run Metashape")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"From the {label} alignment. The book (ch. 2.1) says to set the quality as high "
+                             "as the hardware allows;\nUltra high on hundreds of images can take many hours."
+                             + ("" if georeferenced else "\nNot georeferenced: point cloud only.")))
+        for title, form in (("Dense point cloud (ch. 2.1)", cloud), ("Digital elevation models (ch. 2.2)", dem),
+                            ("Orthomosaic (ch. 2.3)", ortho), ("Multispectral", ms_form), ("Export (part 3)", exp)):
+            box = QGroupBox(title)
+            box.setLayout(form)
+            lay.addWidget(box)
+        lay.addWidget(QLabel(f"Output: {ms.products_dir(align_dir)}"))
+        lay.addWidget(bb)
+
+    def settings(self) -> ms.ProductSettings:
+        return ms.ProductSettings(
+            quality=self.quality.currentText(), filtering=self.filtering.currentText(),
+            min_confidence=self.confidence.value(), dsm=self.dsm.isChecked(), dem_resolution=self.dem_res.value(),
+            dtm=self.dtm.isChecked(), ground_max_angle=self.angle.value(),
+            ground_max_distance=self.distance.value(), ground_cell_size=self.cell.value(),
+            orthomosaic=self.ortho.isChecked(), ortho_resolution=self.ortho_res.value(),
+            refine_seamlines=self.seamlines.isChecked(), fill_holes=self.holes.isChecked(),
+            reflectance=self.reflectance.isChecked() and self.reflectance.isEnabled(),
+            use_panels=self.panels.isChecked(), use_sun_sensor=self.sun.isChecked(),
+            export_las=self.las.isChecked(), export_kmz=self.kmz.isChecked())
+
+
 class AlignWorker(QObject):
-    """Runs ms.align in a thread; log lines and the outcome come back as signals."""
+    """Runs a Metashape job (ms.align by default, or ms.build_products) in a thread; log lines and
+    the outcome come back as signals."""
     log = Signal(str)
-    finished = Signal(object)  # AlignResult
+    finished = Signal(object)  # AlignResult or ProductsResult
     failed = Signal(str, str)  # message, log
 
-    def __init__(self, **kwargs):
+    def __init__(self, fn=None, **kwargs):
         super().__init__()
+        self.fn = fn or ms.align
         self.kwargs = kwargs
         self._cancel = False
 
@@ -125,7 +246,7 @@ class AlignWorker(QObject):
 
     def run(self):
         try:
-            res = ms.align(**self.kwargs, on_log=self.log.emit, cancelled=lambda: self._cancel)
+            res = self.fn(**self.kwargs, on_log=self.log.emit, cancelled=lambda: self._cancel)
         except ms.MetashapeError as e:
             self.failed.emit(str(e), e.log)
         except Exception as e:  # missing binary, bad CRS, ...

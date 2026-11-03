@@ -1,4 +1,5 @@
-"""3D view (pyvista): GPS camera positions, aligned cameras drawn as frusta, coded targets, GCPs.
+"""3D view (pyvista): GPS camera positions, aligned cameras drawn as frusta, coded targets, GCPs,
+and the dense point cloud of a products run.
 
 A row of check boxes shows or hides each layer, like Metashape's Show Cameras / Show Markers.
 """
@@ -15,7 +16,7 @@ from ..bands import band_sort_key
 
 ALIGNED_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR = "#2a6fdb", "#ffb000", "#d62728", "#e8a400"
 # Layer name -> shown by default
-LAYERS = {"GPS positions": True, "Aligned cameras": True, "Coded targets": True, "GCPs": True}
+LAYERS = {"GPS positions": True, "Aligned cameras": True, "Coded targets": True, "GCPs": True, "Dense cloud": True}
 
 
 @dataclass
@@ -106,15 +107,18 @@ class SceneView(QWidget):
             self.set_data(*self._pending[0], **self._pending[1])
 
     def set_data(self, cams, gcps, note: str = "", aligned: list[SceneCamera] | None = None,
-                 image_size: tuple[float, float, float] | None = None, targets=None):
+                 image_size: tuple[float, float, float] | None = None, targets=None, cloud=None):
         """cams: (band, x, y, z, path) GPS positions; gcps / targets: (name, x, y, z);
-        aligned: Metashape's cameras; image_size: (width, height, focal) in pixels for frusta."""
+        aligned: Metashape's cameras; image_size: (width, height, focal) in pixels for frusta;
+        cloud: (xyz n x 3, rgb n x 3 in 0..1) dense points."""
         aligned, targets = aligned or [], targets or []
         self.note.setText(note)
-        self._pending = ((cams, gcps, note), {"aligned": aligned, "image_size": image_size, "targets": targets})
+        self._pending = ((cams, gcps, note), {"aligned": aligned, "image_size": image_size, "targets": targets,
+                                              "cloud": cloud})
         for name in LAYERS:  # disable boxes for empty layers
             n = {"GPS positions": len(cams), "Aligned cameras": len(aligned),
-                 "Coded targets": len(targets), "GCPs": len(gcps)}[name]
+                 "Coded targets": len(targets), "GCPs": len(gcps),
+                 "Dense cloud": 0 if cloud is None else len(cloud[0])}[name]
             self.boxes[name].setEnabled(n > 0)
             self.boxes[name].setText(f"{name} ({n})" if n else name)
         if self.plotter is None:
@@ -124,7 +128,8 @@ class SceneView(QWidget):
         self._actors = {name: [] for name in LAYERS}
         self._highlight = None
         allxyz = [c[1:4] for c in cams] + [g[1:] for g in gcps] + [a.xyz for a in aligned] + [t[1:] for t in targets]
-        self._origin = np.array(allxyz, dtype=float).mean(axis=0) if allxyz else np.zeros(3)
+        self._origin = (np.array(allxyz, dtype=float).mean(axis=0) if allxyz else
+                        cloud[0].mean(axis=0) if cloud is not None and len(cloud[0]) else np.zeros(3))
         o = self._origin
         self._gps = {c[4]: c for c in cams}
         self._cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in aligned}
@@ -142,6 +147,9 @@ class SceneView(QWidget):
             mesh = frusta(list(self._cams.values()), image_size, self._depth) if image_size else None
             if mesh is not None:
                 self._add("Aligned cameras", p.add_mesh(mesh, color=ALIGNED_COLOR, line_width=1.5))
+        if cloud is not None and len(cloud[0]):
+            self._add("Dense cloud", p.add_points(cloud[0] - o, scalars=(np.asarray(cloud[1]) * 255).astype(np.uint8),
+                                                   rgb=True, point_size=2, render_points_as_spheres=False))
         for layer, pts, color, size in (("Coded targets", targets, TARGET_COLOR, 12), ("GCPs", gcps, GCP_COLOR, 14)):
             if pts:
                 xyz = np.array([g[1:] for g in pts], dtype=float) - o
@@ -149,8 +157,9 @@ class SceneView(QWidget):
                                               render_points_as_spheres=True, label=layer))
                 self._add(layer, p.add_point_labels(xyz, [g[0] for g in pts], font_size=10, point_size=1,
                                                     shape_opacity=0.3, always_visible=True))
-        if allxyz:
-            p.add_legend(bcolor=None, face="circle")
+        if allxyz or cloud is not None:
+            if allxyz:
+                p.add_legend(bcolor=None, face="circle")
             p.show_grid(xtitle="X - x0", ytitle="Y - y0", ztitle="Z - z0")
         for name, cb in self.boxes.items():
             self._toggle(name, cb.isChecked(), render=False)
