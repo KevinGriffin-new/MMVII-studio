@@ -28,6 +28,7 @@ from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
 from .ortho_dialog import OrthoDialog
 from .products_view import ProductsView
+from .qc_view import QCView
 from .scene_view import SceneCamera, SceneView
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
@@ -114,6 +115,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(w, "Metashape")
         self.products_view = ProductsView()
         self.tabs.addTab(self.products_view, "Products")
+        self.qc_view = QCView()
+        self.tabs.addTab(self.qc_view, "QC")
+        self._project_gcps: list[tuple[str, float, float, float]] = []
         self.ms_products: ms.ProductsResult | None = None
         self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
@@ -485,7 +489,9 @@ class MainWindow(QMainWindow):
                 studio = orthomod.read_studio(out)
             except (OSError, ValueError, KeyError) as e:
                 self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(out)}: {e}")
-        self.products_view.set_result(orthomod.merge_products(self.ms_products, studio), self._units())
+        merged = orthomod.merge_products(self.ms_products, studio)
+        self.products_view.set_result(merged, self._units())
+        self.qc_view.set_context(self.project.root, merged, self._project_gcps, self._units())
         sensors = (self.ms_result.info.get("sensors") or []) if self.ms_result else []
         self.lens_view.set_metashape(band if self.ms_result else "",
                                      lensmod.calibration_files(out, sensors) if self.ms_result else [])
@@ -583,6 +589,7 @@ class MainWindow(QMainWindow):
                 map_gcps.append(MapGCP(g.name, x, y))
                 scene_gcps.append((g.name, x, y, g.z))
         _fill(self.gcp_table, gcp_rows)
+        self._project_gcps = list(scene_gcps)
 
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
         self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "")

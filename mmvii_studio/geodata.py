@@ -27,6 +27,14 @@ class Raster:
     def resolution_y(self) -> float:
         return (self.extent[3] - self.extent[2]) / self.data.shape[0]
 
+    def value_at(self, x: np.ndarray, y: np.ndarray, band: int = 0) -> np.ndarray:
+        """Value of the pixel containing each point (ASPRS C.11 extraction); NaN outside."""
+        g = self.data[:, :, band]
+        c = np.floor((np.asarray(x, float) - self.extent[0]) / self.resolution).astype(int)
+        r = np.floor((self.extent[3] - np.asarray(y, float)) / self.resolution_y).astype(int)
+        inside = (c >= 0) & (c < g.shape[1]) & (r >= 0) & (r < g.shape[0])
+        return np.where(inside, g[np.clip(r, 0, g.shape[0] - 1), np.clip(c, 0, g.shape[1] - 1)], np.nan)
+
     def sample(self, x: np.ndarray, y: np.ndarray, band: int = 0) -> np.ndarray:
         """Bilinear value at map coordinates; NaN outside or next to no data."""
         g = self.data[:, :, band]
@@ -52,6 +60,38 @@ def _geokey(keys, key: int) -> int | None:
     return None
 
 
+def _georef(page):
+    """(scale, tiepoint, EPSG, number of trailing alpha samples) of a GeoTIFF page."""
+    tags = page.tags
+    scale = tags[_GEO_PIXEL_SCALE].value if _GEO_PIXEL_SCALE in tags else (1.0, 1.0, 0.0)
+    tie = tags[_GEO_TIEPOINT].value if _GEO_TIEPOINT in tags else (0, 0, 0, 0.0, 0.0, 0.0)
+    keys = tags[_GEO_KEYS].value if _GEO_KEYS in tags else None
+    epsg = _geokey(keys, _PROJECTED_CS) or _geokey(keys, _GEOGRAPHIC_CS)
+    if epsg == 32767:  # user-defined
+        epsg = None
+    # Extra samples are spectral bands (unspecified) or alpha (associated / unassociated)
+    kinds = list(page.extrasamples or ())
+    alpha = 0
+    while kinds and int(kinds[-1]) in (1, 2):
+        kinds.pop()
+        alpha += 1
+    return scale, tie, epsg, alpha
+
+
+def _finish(data: np.ndarray, alpha: int, nodata: float | None) -> np.ndarray:
+    """rows x cols x bands float32, NaN where alpha is 0 or the value is nodata."""
+    if data.ndim == 2:
+        data = data[:, :, None]
+    out = data.astype(np.float32)
+    if alpha:
+        mask = out[:, :, -1] == 0
+        out = out[:, :, :-alpha]
+        out[mask] = np.nan
+    if nodata is not None:
+        out[out == nodata] = np.nan
+    return out
+
+
 def read_geotiff(path: Path, nodata: float | None = None, max_pixels: int | None = None) -> Raster:
     """A GeoTIFF as float32 with NaN for no data: nodata values, and pixels whose alpha band
     (the last extra sample, after the colour or spectral bands) is 0. With max_pixels, the
@@ -59,19 +99,7 @@ def read_geotiff(path: Path, nodata: float | None = None, max_pixels: int | None
     import tifffile
     with tifffile.TiffFile(path) as tif:
         page = tif.pages[0]
-        tags = page.tags
-        scale = tags[_GEO_PIXEL_SCALE].value if _GEO_PIXEL_SCALE in tags else (1.0, 1.0, 0.0)
-        tie = tags[_GEO_TIEPOINT].value if _GEO_TIEPOINT in tags else (0, 0, 0, 0.0, 0.0, 0.0)
-        keys = tags[_GEO_KEYS].value if _GEO_KEYS in tags else None
-        epsg = _geokey(keys, _PROJECTED_CS) or _geokey(keys, _GEOGRAPHIC_CS)
-        if epsg == 32767:  # user-defined
-            epsg = None
-        # Extra samples are spectral bands (unspecified) or alpha (associated / unassociated)
-        kinds = list(page.extrasamples or ())
-        alpha = 0
-        while kinds and int(kinds[-1]) in (1, 2):
-            kinds.pop()
-            alpha += 1
+        scale, tie, epsg, alpha = _georef(page)
         planar = page.planarconfig == tifffile.PLANARCONFIG.SEPARATE
         series = tif.series[0]
         level = series
@@ -82,21 +110,56 @@ def read_geotiff(path: Path, nodata: float | None = None, max_pixels: int | None
                     break
         data = level.asarray()
         factor = page.imagewidth / level.pages[0].imagewidth
-    if data.ndim == 2:
-        data = data[:, :, None]
-    elif planar:
+    if data.ndim == 3 and planar:
         data = np.moveaxis(data, 0, -1)
-    out = data.astype(np.float32)
-    if alpha:
-        mask = out[:, :, -1] == 0
-        out = out[:, :, :-alpha]
-        out[mask] = np.nan
-    if nodata is not None:
-        out[out == nodata] = np.nan
+    out = _finish(data, alpha, nodata)
     rows, cols = out.shape[:2]
     sx, sy = scale[0] * factor, scale[1] * factor
     left, top = tie[3] - tie[0] * scale[0], tie[4] + tie[1] * scale[1]
     return Raster(out, (left, left + cols * sx, top - rows * sy, top), epsg)
+
+
+def read_window(path: Path, xmin: float, xmax: float, ymin: float, ymax: float,
+                nodata: float | None = None) -> Raster | None:
+    """The part of a GeoTIFF inside a map window, at full resolution, decoding only the tiles
+    it touches (so a chip of a multi-gigabyte orthomosaic is cheap). None outside the raster."""
+    import tifffile
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[0]
+        scale, tie, epsg, alpha = _georef(page)
+        left, top = tie[3] - tie[0] * scale[0], tie[4] + tie[1] * scale[1]
+        rows, cols = page.imagelength, page.imagewidth
+        c0 = max(int(np.floor((xmin - left) / scale[0])), 0)
+        c1 = min(int(np.ceil((xmax - left) / scale[0])), cols)
+        r0 = max(int(np.floor((top - ymax) / scale[1])), 0)
+        r1 = min(int(np.ceil((top - ymin) / scale[1])), rows)
+        if c0 >= c1 or r0 >= r1:
+            return None
+        spp = page.samplesperpixel
+        if page.is_tiled and page.planarconfig != tifffile.PLANARCONFIG.SEPARATE:
+            tw, tl = page.tilewidth, page.tilelength
+            across = (cols + tw - 1) // tw
+            out = np.zeros((r1 - r0, c1 - c0, spp), page.dtype)
+            fh = tif.filehandle
+            for tr in range(r0 // tl, (r1 - 1) // tl + 1):
+                for tc in range(c0 // tw, (c1 - 1) // tw + 1):
+                    k = tr * across + tc
+                    if not page.databytecounts[k]:
+                        continue  # empty tile
+                    fh.seek(page.dataoffsets[k])
+                    seg = page.decode(fh.read(page.databytecounts[k]), k, jpegtables=page.jpegtables)[0]
+                    seg = seg.reshape(tl, tw, spp)
+                    ar0, ac0 = tr * tl, tc * tw
+                    a, b = max(r0, ar0), min(r1, ar0 + tl)
+                    c, d = max(c0, ac0), min(c1, ac0 + tw)
+                    out[a - r0:b - r0, c - c0:d - c0] = seg[a - ar0:b - ar0, c - ac0:d - ac0]
+        else:
+            out = page.asarray()
+            if out.ndim == 3 and page.planarconfig == tifffile.PLANARCONFIG.SEPARATE:
+                out = np.moveaxis(out, 0, -1)
+            out = out[r0:r1, c0:c1]
+    x0, y0 = left + c0 * scale[0], top - r0 * scale[1]
+    return Raster(_finish(out, alpha, nodata), (x0, left + c1 * scale[0], top - r1 * scale[1], y0), epsg)
 
 
 def write_geotiff(path: Path, data: np.ndarray, extent: tuple[float, float, float, float],

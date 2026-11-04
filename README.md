@@ -80,11 +80,46 @@ takes the geoid undulation for an orthometric DEM.
 The output goes to `Metashape-Reference/<band>/Studio-Ortho/`:
 - `ortho_<dem>.tif`: a GeoTIFF with an alpha band, plus a preview
 - `source_<dem>.tif`: the image used for each cell (0 = none)
+- `seams_<dem>.csv`: the seamline mismatch measured at up to 150 points where two images meet.
+  At each point the same ground patch is rendered from both images and cross-correlated; the
+  shift between them is the mismatch.
 - `result.json`
 
 The Products tab shows these orthos next to Metashape's, with *Seamlines* and *Source image per
 cell* views. Not yet supported: colour balancing, occlusion handling, MMVII orientations, and the
 slave bands of a multispectral rig (only the master band is used).
+
+## Accuracy and QC (ASPRS 2024)
+
+The **QC** tab tests an ortho and a DEM against surveyed check points, following the ASPRS
+Positional Accuracy Standards for Digital Geospatial Data, Edition 2, Version 2 (2024):
+
+1. Add check points with *Use project GCPs*, or with *Load check points…* from a text file of
+   name, easting, northing and height in the project CRS. Set each point's role: Check
+   (independent), Control (used in the adjustment, reported separately) or Ignore.
+2. Choose the ortho and the DEM: Metashape's products, Studio's orthos, or any GeoTIFF in the
+   project CRS.
+3. Click each check point in the full-resolution ortho chip. *Heights from DEM* reads the DEM
+   pixel that contains each surveyed position (section C.11).
+
+The report gives, for each axis, n, mean, median, sample standard deviation, min, max and RMSE.
+Then:
+- RMSE_H1 and RMSE_V1, the product's fit to the check points
+- RMSE_H and RMSE_V, which combine that fit with the survey's own accuracy (RMSE_H2, RMSE_V2)
+- RMSE_3D
+- pass or fail against the target classes
+- blunders: any error over 3 × the target
+- bias: a mean error over 25 % of the target
+- the reporting statements of section 7.16.1, worded for fewer than 30 check points when that
+  applies
+- what the targets require of the aerial triangulation and the ground control
+
+For the ortho it also reports NoData holes inside the coverage. For Studio's orthos it adds the
+seamline mismatch, checked against 2 × RMSE_H.
+
+*Export report…* writes the report, a residuals CSV and the error-vector plot. Points, roles,
+measurements and settings are saved in `Studio-QC/qc.json`. Not yet supported: re-running the
+adjustment with different control/check splits (cross-validation).
 
 ## Run
 

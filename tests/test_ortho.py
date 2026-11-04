@@ -131,6 +131,9 @@ def test_orthorectify_synthetic_flight(flight):
                                                                     resolution=0.05, resampling="Bilinear"))
     level, _ = _truth_correlation(flat.get("Studio ortho on plane").path(flat.out_dir, "tif"), tex, geo)
     assert level < with_dem - 0.3
+    # seamline mismatch: features continue across the seams on the DEM, not on the plane
+    assert p.info["seam_mismatch"]["points"] > 50 and p.info["seam_mismatch"]["median"] < 0.01
+    assert flat.get("Studio ortho on plane").info["seam_mismatch"]["median"] > 0.1
     assert [q.name for q in ortho.read_studio(out).products] == ["Studio ortho on DTM", "Studio ortho on plane"]
 
     merged = ortho.merge_products(None, ortho.read_studio(out))

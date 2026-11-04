@@ -345,6 +345,26 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
     out = Path(align_dir) / OUT_DIR
     out.mkdir(exist_ok=True)
     slug = _slug(s.dem_label)
+
+    def height(gx, gy):
+        return dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(np.shape(gx), ground)
+
+    log("Seamline mismatch…")
+    seams = seam_mismatch(cams, frames, height, image, source, left, top, res_out)
+    with open(out / f"seams_{slug}.csv", "w") as f:
+        f.write("x,y,image_a,image_b,dx,dy,mismatch,ncc\n")
+        for m in seams:
+            f.write(f"{m.x:.3f},{m.y:.3f},{cams[m.a].name},{cams[m.b].name},{m.dx:.4f},{m.dy:.4f},"
+                    f"{m.mismatch:.4f},{m.ncc:.3f}\n")
+    sm = np.array([m.mismatch for m in seams])
+    seam_info = {"points": len(seams), "median": float(np.median(sm)) if len(sm) else None,
+                 "rms": float(np.sqrt(np.mean(sm ** 2))) if len(sm) else None,
+                 "p95": float(np.percentile(sm, 95)) if len(sm) else None,
+                 "max": float(sm.max()) if len(sm) else None,
+                 "search_limit": 6 * res_out}  # shifts at the limit are lower bounds
+    if len(sm):
+        log(f"Seamline mismatch at {len(sm)} points: median {seam_info['median']:.3f}, "
+            f"95 % {seam_info['p95']:.3f}, max {seam_info['max']:.3f}")
     extent = (left, left + cols * res_out, top - rows * res_out, top)
     epsg = hcrs.to_epsg()
     vert = next((c.to_epsg() for c in crs.sub_crs_list if c.is_vertical), None) if crs.is_compound else None
@@ -369,13 +389,14 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
         band_names = [res.info.get("label") or f"Band {k + 1}" for k in range(bands)][:bands]
     product = {"name": f"Studio ortho on {s.dem_label}", "kind": "ortho",
                "files": {"tif": f"ortho_{slug}.tif", "preview": f"ortho_{slug}_preview.tif",
-                         "source": f"source_{slug}.tif", "source_preview": f"source_{slug}_preview.tif"},
+                         "source": f"source_{slug}.tif", "source_preview": f"source_{slug}_preview.tif",
+                         "seams": f"seams_{slug}.csv"},
                "info": {"resolution": res_out, "width": cols, "height": rows, "bands": band_names,
                         "left": extent[0], "right": extent[1], "bottom": extent[2], "top": extent[3],
                         "dem": str(s.dem) if s.dem else None, "dem_label": s.dem_label,
                         "plane_height": None if s.dem else s.height, "height_offset": s.height_offset,
                         "resampling": s.resampling, "seamlines": "nearest nadir (closest camera centre)",
-                        "images_used": len(used), "coverage": float(covered.mean()),
+                        "images_used": len(used), "coverage": float(covered.mean()), "seam_mismatch": seam_info,
                         "sources": [cams[k].name for k in range(len(cams))], "notes": notes}}
     result_path = out / ms.RESULT
     try:
@@ -389,6 +410,102 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
     log(f"Ortho on {s.dem_label}: {cols} × {rows} at {res_out:g}, {100 * covered.mean():.0f}% covered "
         f"from {len(used)} images → {out / product['files']['tif']}")
     return read_studio(Path(align_dir))
+
+
+@dataclass
+class SeamPoint:
+    x: float  # map coordinates of the seam point
+    y: float
+    a: int  # the two images meeting there (camera indices)
+    b: int
+    dx: float  # shift of image b's rendering against image a's, map units
+    dy: float
+    ncc: float  # correlation at the best shift
+
+    @property
+    def mismatch(self) -> float:
+        return float(np.hypot(self.dx, self.dy))
+
+
+def _ncc_shift(a: np.ndarray, b: np.ndarray, search: int):
+    """Integer shift (di, dj) of b against a maximising normalised cross-correlation over the
+    centre of a, refined to sub-pixel by a parabola; and the correlation."""
+    n = a.shape[0]
+    core = slice(search, n - search)
+    ta = a[core, core]
+    ta = ta - ta.mean()
+    na = np.sqrt((ta * ta).sum())
+    if na == 0:
+        return None
+    scores = np.full((2 * search + 1, 2 * search + 1), -1.0)
+    for i in range(-search, search + 1):
+        for j in range(-search, search + 1):
+            tb = b[search + i:n - search + i, search + j:n - search + j]
+            tb = tb - tb.mean()
+            nb = np.sqrt((tb * tb).sum())
+            if nb > 0:
+                scores[i + search, j + search] = float((ta * tb).sum() / (na * nb))
+    i, j = np.unravel_index(np.argmax(scores), scores.shape)
+
+    def refine(m1, c, p1):
+        d = m1 - 2 * c + p1
+        return 0.5 * (m1 - p1) / d if d < 0 else 0.0
+
+    di = refine(scores[i - 1, j], scores[i, j], scores[i + 1, j]) if 0 < i < 2 * search else 0.0
+    dj = refine(scores[i, j - 1], scores[i, j], scores[i, j + 1]) if 0 < j < 2 * search else 0.0
+    return i - search + di, j - search + dj, float(scores[i, j])
+
+
+def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames, height, image, source: np.ndarray,
+                  left: float, top: float, res: float, max_points: int = 150, patch: int = 48,
+                  search: int = 6, min_ncc: float = 0.6, seed: int = 0) -> list[SeamPoint]:
+    """Geometric mismatch along the seamlines: at sample points where two images meet, render
+    the same ground patch from both, and find the shift that best aligns them. A shift of
+    zero means features continue across the seam; ASPRS allows up to 2 * RMSE_H."""
+    h = (source[:, 1:] != source[:, :-1]) & (source[:, 1:] > 0) & (source[:, :-1] > 0)  # east-west neighbours
+    v = (source[1:, :] != source[:-1, :]) & (source[1:, :] > 0) & (source[:-1, :] > 0)  # north-south
+    hr, hc = np.nonzero(h)
+    vr, vc = np.nonzero(v)
+    rr, cc = np.concatenate([hr, vr]), np.concatenate([hc, vc])
+    across = np.concatenate([np.ones(len(hr), bool), np.zeros(len(vr), bool)])
+    if not len(rr):
+        return []
+    pick = np.random.default_rng(seed).choice(len(rr), min(max_points * 3, len(rr)), replace=False)
+    half = patch // 2
+    off = (np.arange(patch) - half + 0.5) * res
+    out = []
+    for k in pick:
+        r, c = int(rr[k]), int(cc[k])
+        if across[k]:
+            a, b = int(source[r, c]) - 1, int(source[r, c + 1]) - 1
+            x0, y0 = left + (c + 1) * res, top - (r + 0.5) * res  # on the seam
+        else:
+            a, b = int(source[r, c]) - 1, int(source[r + 1, c]) - 1
+            x0, y0 = left + (c + 0.5) * res, top - (r + 1) * res
+        gx, gy = np.meshgrid(x0 + off, y0 - off)
+        gz = height(gx.ravel(), gy.ravel())
+        if not np.isfinite(gz).all():
+            continue
+        p = frames.ecef(gx.ravel(), gy.ravel(), gz)
+        grey = []
+        for cam in (a, b):
+            u, v = cams[cam].to_pixels(p)
+            w, hh = cams[cam].cal.width, cams[cam].cal.height
+            if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
+                break
+            vals = resample(image(cam), u, v, RESAMPLING[1])
+            grey.append(vals.mean(axis=1).reshape(patch, patch))
+        if len(grey) < 2:
+            continue
+        found = _ncc_shift(grey[0], grey[1], search)
+        if found is None or found[2] < min_ncc:
+            continue
+        di, dj, score = found
+        # b's patch matches a's when shifted by (di, dj) cells: rows run south
+        out.append(SeamPoint(x0, y0, a, b, float(dj * res), float(-di * res), score))
+        if len(out) >= max_points:
+            break
+    return out
 
 
 def studio_dir(align_dir: Path) -> Path:
