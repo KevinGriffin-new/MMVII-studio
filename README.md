@@ -89,6 +89,30 @@ The Products tab shows these orthos next to Metashape's, with *Seamlines* and *S
 cell* views. Not yet supported: colour balancing, occlusion handling, MMVII orientations, and the
 slave bands of a multispectral rig (only the master band is used).
 
+## PPK geotags (DJI MRK + .pos)
+
+*Import ▸ PPK geotags* gives DJI images camera positions from the drone's `Timestamp.MRK` file
+and, optionally, a post-processed trajectory (GEOM 3071 Lab W8). The trajectory is an Emlid
+Studio or RTKLIB `.pos` file, with times in GPST or UTC and positions in degrees, d m s or ECEF.
+
+- Each image is matched to its MRK line by the sequence number that ends its file name
+  (`DJI_…_0405.JPG`).
+- The time in the file name (local time) must be a constant time-zone offset from the event's
+  GPS time, which rejects images from another flight.
+- With a trajectory, each exposure is interpolated between the two epochs around it and gets the
+  worse of their qualities. Without one, the drone's real-time MRK position is used.
+- The MRK's antenna-to-camera offset (north, east, down in mm) is then added.
+
+The map draws the geotags as rings coloured by quality: fix, float or single. The result is
+saved in `Studio-PPK/geotags.csv`.
+
+In *Metashape ▸ Align photos*, *Camera positions from PPK geotags* replaces the images' EXIF GPS
+with these positions and their accuracies. A fix with no standard deviations gets 2 cm
+horizontal and 4 cm vertical. Float and single solutions get at least 0.3 m and 2 m
+horizontally, since their own standard deviations are optimistic. A PPK solution is in the frame
+of the base station's coordinates; choose it in the dialog (for example NAD83(CSRS)). Heights
+are ellipsoidal.
+
 ## Accuracy and QC (ASPRS 2024)
 
 The **QC** tab tests an ortho and a DEM against surveyed check points, following the ASPRS

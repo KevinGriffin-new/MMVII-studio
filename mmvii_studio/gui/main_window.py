@@ -20,6 +20,7 @@ from .. import lens as lensmod
 from .. import metashape as ms
 from .. import mmvii
 from .. import ortho as orthomod
+from .. import ppk
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
@@ -27,6 +28,7 @@ from .lens_view import LensView
 from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
 from .ortho_dialog import OrthoDialog
+from .ppk_dialog import PPKDialog
 from .products_view import ProductsView
 from .qc_view import QCView
 from .scene_view import SceneCamera, SceneView
@@ -183,6 +185,7 @@ class MainWindow(QMainWindow):
         m = self.menuBar().addMenu("&Import")
         self.act_scan = self._action(m, "&Scan images", self.scan_images, "Ctrl+I")
         self.act_gcp = self._action(m, "&Ground control points…", self.import_gcps, "Ctrl+G")
+        self.act_ppk = self._action(m, "&PPK geotags (DJI MRK + .pos)…", self.import_ppk)
 
         m = self.menuBar().addMenu("&Metashape")
         self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
@@ -215,7 +218,7 @@ class MainWindow(QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.act_crs, self.act_scan, self.act_gcp):
+        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk):
             a.setEnabled(has)
         running = self.ms_running
         self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
@@ -286,6 +289,19 @@ class MainWindow(QMainWindow):
             self.append_log(f"  skipped {e}")
         self.refresh_all()
 
+    def import_ppk(self):
+        p = self.project
+        if not p.images:
+            QMessageBox.information(self, "PPK geotags", "Scan the images first.")
+            return
+        dlg = PPKDialog(p.root, [im.path for im in p.images], ppk.load_settings(p.root), self)
+        if not dlg.exec() or not dlg.tags:
+            return
+        ppk.save(p.root, dlg.tags, dlg.settings())
+        self.append_log(f"PPK geotags: {ppk.summary(dlg.tags)} → {ppk.geotags_path(p.root)}")
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.map_view)
+
     def import_gcps(self):
         p = self.project
         sets = [s.name for s in p.gcp_sets()]
@@ -320,11 +336,16 @@ class MainWindow(QMainWindow):
         crs = p.effective_crs()
         rig = ms.rig_bands(p.bands)
         current = ms.MULTISPECTRAL if self.band_filter.currentText() == ALL_BANDS else self.band_filter.currentText()
-        dlg = AlignDialog(p.bands, current, p.root, crs.name, self, rig=rig)
+        tags = ppk.read_geotags(ppk.geotags_path(p.root))
+        dlg = AlignDialog(p.bands, current, p.root, crs.name, self, rig=rig,
+                          geotags=ppk.summary(tags) if tags else "")
         if not dlg.exec():
             return
         band = dlg.band.currentText()
         extra = {}
+        if tags and dlg.geotags.isChecked():
+            extra["references"] = ppk.references(tags)
+            extra["references_crs"] = ppk.load_settings(p.root).get("crs", "EPSG::4326")
         if band == ms.MULTISPECTRAL:
             images, _, skipped = ms.rig_images(p.captures, rig)
             extra["rig"] = rig
@@ -592,7 +613,11 @@ class MainWindow(QMainWindow):
         self._project_gcps = list(scene_gcps)
 
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
-        self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "")
+        shown = {im.path for im in imgs}
+        tags = [g for g in ppk.read_geotags(ppk.geotags_path(p.root)) if g.image in shown]
+        txy = to_map_xy([(g.lon, g.lat) for g in tags], crs) if tags else []
+        self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "",
+                               geotags=[(x, y, g.quality) for g, (x, y) in zip(tags, txy)])
         self._load_metashape(band)
         self._update_scene(gps, pos, crs, scene_gcps)
         n_gcp = len(map_gcps)

@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from ..bands import band_sort_key
 
 # Colours per band, matched to the band where it means something.
+QUALITY_COLORS = {"fix": "#1a9850", "float": "#fdae61", "ppp": "#66bd63", "dgps": "#f46d43",
+                  "sbas": "#f46d43", "single": "#d73027", "none": "#555555"}
 BAND_COLORS = {"RGB": "#4c72b0", "Blue": "#1f5fd6", "Green": "#2ca02c", "Red": "#d62728",
                "RedEdge": "#b5446e", "NIR": "#8c564b", "LWIR": "#ff7f0e", "Panchro": "#7f7f7f"}
 
@@ -50,7 +52,9 @@ class MapView(QWidget):
         self.canvas.mpl_connect("pick_event", self._on_pick)
         self.set_data([], [], "", "")
 
-    def set_data(self, cams: list[MapCamera], gcps: list[MapGCP], crs_name: str, units: str):
+    def set_data(self, cams: list[MapCamera], gcps: list[MapGCP], crs_name: str, units: str,
+                 geotags: list[tuple[float, float, str]] | None = None):
+        """geotags: PPK camera positions (x, y, quality), drawn as rings coloured by quality."""
         self._cams = cams
         ax = self.ax
         ax.clear()
@@ -66,12 +70,18 @@ class MapView(QWidget):
         if len(cams) > 1:
             ax.plot([c.x for c in cams if c.band == bands[0]], [c.y for c in cams if c.band == bands[0]],
                     lw=0.5, c="#999999", zorder=1)
+        for q in sorted({g[2] for g in geotags or []}, key=lambda q: list(QUALITY_COLORS).index(q)
+                        if q in QUALITY_COLORS else 99):
+            sub = [g for g in geotags if g[2] == q]
+            ax.scatter([g[0] for g in sub], [g[1] for g in sub], s=55, facecolors="none",
+                       edgecolors=QUALITY_COLORS.get(q, "#555555"), linewidths=1.2, zorder=2.5,
+                       label=f"Geotag {q} ({len(sub)})")
         if gcps:
             ax.scatter([g.x for g in gcps], [g.y for g in gcps], marker="^", s=70, c="#e8a400",
                        edgecolors="black", linewidths=0.6, label=f"GCP ({len(gcps)})", zorder=3)
             for g in gcps:
                 ax.annotate(g.name, (g.x, g.y), xytext=(4, 4), textcoords="offset points", fontsize=8)
-        if cams or gcps:
+        if cams or gcps or geotags:
             ax.legend(loc="best", fontsize=8)
             ax.set_aspect("equal", adjustable="datalim")
         else:

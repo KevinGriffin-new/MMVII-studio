@@ -276,13 +276,16 @@ def rig_images(captures, bands: list[str]) -> tuple[list[str], list[int], list[s
 
 def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSettings | None = None,
           label: str = "", scalebars: list[ScaleBar] | None = None, rig: list[str] | None = None,
+          references: dict[str, list[float]] | None = None, references_crs: str | None = None,
           **kw) -> AlignResult:
     """Align images (paths relative to root) in Metashape and export their poses into out_dir.
 
     crs is the pyproj CRS the camera references are converted to before alignment and the
     estimated centres are written in (the book's "Convert reference"). Scale bars need markers,
     i.e. settings.detect_targets. With rig (band names), images come from rig_images and are
-    added as one multi-camera system, so products carry every band.
+    added as one multi-camera system, so products carry every band. references (image ->
+    lon, lat, h, sigma x, y, z; e.g. PPK geotags) replace the images' EXIF positions; they are in
+    references_crs (Metashape form, e.g. "EPSG::4326", the default).
     """
     if not images:
         raise ValueError("No images to align")
@@ -293,6 +296,8 @@ def align(root: Path, images: list[str], crs, out_dir: Path, settings: AlignSett
     job = {"task": "align", "label": label, "root": str(root), "images": list(images),
            "crs": metashape_crs(crs), "crs_name": crs.name, "settings": settings.to_job(),
            "scalebars": [asdict(s) for s in scalebars or []]}
+    if references:
+        job.update(references=references, references_crs=references_crs or "EPSG::4326")
     if rig:
         if len(images) % len(rig):
             raise ValueError("Rig images must come in complete captures")

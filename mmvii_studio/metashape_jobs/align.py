@@ -210,13 +210,30 @@ def run(job, out, log, result):
         stage(result, log, "Add photos", lambda cb: chunk.addPhotos(paths, progress=cb))
 
     # Convert reference: GPS positions come in as WGS 84; express them in the project CRS.
+    # PPK geotags from Studio ("references": image -> lon, lat, h, sx, sy, sz) replace them.
     src, dst = chunk.crs, Metashape.CoordinateSystem(job["crs"])
+    refs = job.get("references") or {}
+    ref_src = Metashape.CoordinateSystem(job["references_crs"]) if job.get("references_crs") else src
     has_ref = False
+    n_ppk = 0
     for cam in chunk.cameras:
+        rel = rel_of.get(norm(cam.photo.path)) if cam.photo else None
+        r = refs.get(rel)
+        if r is not None:
+            loc = Metashape.CoordinateSystem.transform(Metashape.Vector(r[:3]), ref_src, dst)
+            cam.reference.location = loc
+            cam.reference.location_accuracy = Metashape.Vector(r[3:6])
+            cam.reference.location_enabled = True
+            n_ppk += 1
+            has_ref = True
+            continue
         loc = cam.reference.location
         if loc is not None:
             cam.reference.location = Metashape.CoordinateSystem.transform(loc, src, dst)
             has_ref = True
+    if refs:
+        result["geotagged"] = n_ppk
+        log.write("Camera positions from Studio geotags: %d of %d images" % (n_ppk, len(chunk.cameras)))
     # Without camera positions (e.g. close-range photos) keep Metashape's local frame.
     chunk.crs = dst if has_ref else None
     result["local_frame"] = not has_ref

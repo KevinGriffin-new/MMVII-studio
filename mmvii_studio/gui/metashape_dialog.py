@@ -20,8 +20,9 @@ TARGETS = {"Off": "", "Auto (circular 12/14/16/20 bit)": "auto", "Circular 12 bi
 
 class AlignDialog(QDialog):
     def __init__(self, bands: list[str], current_band: str, root: Path, crs_name: str, parent=None,
-                 rig: list[str] | None = None):
-        """rig: bands that can be aligned together as one multispectral camera system."""
+                 rig: list[str] | None = None, geotags: str = ""):
+        """rig: bands that can be aligned together as one multispectral camera system. geotags:
+        a summary of the project's PPK geotags, if any."""
         super().__init__(parent)
         self.setWindowTitle("Metashape ▸ Align Photos (reference)")
         self.root = root
@@ -60,12 +61,18 @@ class AlignDialog(QDialog):
         self.scalebars.setMaximumHeight(70)
         self.targets.currentTextChanged.connect(lambda t: self.scalebars.setEnabled(TARGETS[t] != ""))
         self.scalebars.setEnabled(False)
+        self.geotags = QCheckBox(f"Camera positions from PPK geotags ({geotags})" if geotags
+                                 else "Camera positions from PPK geotags (none: Import ▸ PPK geotags)")
+        self.geotags.setChecked(bool(geotags))
+        self.geotags.setEnabled(bool(geotags))
+        self.geotags.setToolTip("Replace the images' EXIF GPS with Studio-PPK/geotags.csv, with their accuracies")
         self.out_label = QLabel()
         self.band.currentTextChanged.connect(self._update_out)
         self._update_out()
 
         form = QFormLayout()
         form.addRow("Images (band)", self.band)
+        form.addRow("", self.geotags)
         form.addRow("Accuracy", self.accuracy)
         form.addRow("", self.generic)
         form.addRow("", self.reference)
