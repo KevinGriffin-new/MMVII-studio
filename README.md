@@ -113,6 +113,29 @@ horizontally, since their own standard deviations are optimistic. A PPK solution
 of the base station's coordinates; choose it in the dialog (for example NAD83(CSRS)). Heights
 are ellipsoidal.
 
+### Processing the trajectory with RTKLIB
+
+*Process with RTKLIB…* in the same dialog makes the `.pos` file itself, in place of Emlid Studio.
+It runs RTKLIB's `rnx2rtkp` (rtklibexplorer demo5) on the drone's RINEX observations (DJI:
+`…_PPKOBS.obs`, found beside the MRK) against a base station's.
+
+- Base position: latitude and longitude (decimal or d m s, e.g. `N54° 04' 53.229907"`), the
+  mark's **ellipsoidal** height and the antenna height above the mark. A CGVD2013 height needs
+  the geoid added first (Lab W8's Mon02-01: 62.540 m + N −9.46 m = 53.08 m). *From base RINEX
+  header* fills in the receiver's approximate position, which is only good to metres.
+- Satellite systems and frequencies are those both receivers logged. Navigation files are taken
+  from both observation folders.
+- Settings: kinematic, forward and backward combined, 15° elevation mask, fix-and-hold, GLONASS
+  ambiguities left float.
+- The solution and the `.conf` used go to `Studio-PPK/rtklib/`.
+
+On W8 (GPS + GLONASS, L1+L2, a 200 m baseline), 86% of the 6288 epochs fix and 412 of the 520
+images get a fixed position. The float ones are at the ends of the flight lines.
+
+Studio finds `rnx2rtkp` from the path in the dialog, the `RNX2RTKP` environment variable, or
+`PATH`. To build it on macOS from `app/consapp/rnx2rtkp/gcc`, add `-D_DARWIN_C_SOURCE` to
+`CFLAGS` and run `make LDLIBS=-lm`.
+
 ## Accuracy and QC (ASPRS 2024)
 
 The **QC** tab tests an ortho and a DEM against surveyed check points, following the ASPRS

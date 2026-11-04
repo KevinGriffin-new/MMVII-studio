@@ -1,5 +1,6 @@
 """Import ▸ PPK geotags: camera positions of DJI images from the drone's Timestamp.MRK file and,
-optionally, a post-processed trajectory (Emlid Studio or RTKLIB .pos), as in GEOM 3071 Lab W8."""
+optionally, a post-processed trajectory (Emlid Studio or RTKLIB .pos, or one processed here with
+rnx2rtkp), as in GEOM 3071 Lab W8."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
                                QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
 from .. import ppk
+from .rtklib_dialog import RtklibDialog
 
 # Geographic CRSs a PPK solution is commonly in: that of the base station's coordinates
 FRAMES = {"WGS 84 (EPSG:4326)": "EPSG::4326", "NAD83(CSRS) (EPSG:4617)": "EPSG::4617",
@@ -23,6 +25,7 @@ class PPKDialog(QDialog):
         self.root, self.images = root, images
         self.tags: list[ppk.Geotag] = []
         settings = settings or {}
+        self.rtklib = settings.get("rtklib", {})
         self.mrk = QLineEdit(settings.get("mrk", ""))
         self.pos = QLineEdit(settings.get("pos", ""))
         self.pos.setPlaceholderText("optional: without it the drone's real-time positions are used")
@@ -35,7 +38,7 @@ class PPKDialog(QDialog):
         for e in (self.mrk, self.pos):
             e.editingFinished.connect(self._preview)
 
-        def row(edit, title, filt):
+        def row(edit, title, filt, *extra):
             w = QWidget()
             h = QHBoxLayout(w)
             h.setContentsMargins(0, 0, 0, 0)
@@ -43,12 +46,18 @@ class PPKDialog(QDialog):
             b = QPushButton("Browse…")
             b.clicked.connect(lambda: self._browse(edit, title, filt))
             h.addWidget(b)
+            for e in extra:
+                h.addWidget(e)
             return w
+
+        process = QPushButton("Process with RTKLIB…")
+        process.setToolTip("Make the trajectory from the drone's and a base station's RINEX files with rnx2rtkp")
+        process.clicked.connect(self._process)
 
         form = QFormLayout()
         form.addRow("Timestamp.MRK", row(self.mrk, "DJI timestamp file", "MRK (*.MRK *.mrk);;All files (*)"))
         form.addRow("Trajectory (.pos)", row(self.pos, "Emlid Studio / RTKLIB solution",
-                                             "Solutions (*.pos *.txt);;All files (*)"))
+                                             "Solutions (*.pos *.txt);;All files (*)", process))
         form.addRow("Positions are in", self.frame)
         about = QLabel("Each photo is matched to its MRK line by the sequence number ending its file name, and "
                        "placed on the trajectory at its exposure time, plus the antenna-to-camera offset. A PPK "
@@ -103,6 +112,14 @@ class PPKDialog(QDialog):
         self.result.setText("<br>".join(lines))
         ok.setEnabled(bool(self.tags))
 
+    def _process(self):
+        dlg = RtklibDialog(self.root, self.rtklib, self.mrk.text().strip(), self)
+        done = dlg.exec()
+        self.rtklib = dlg.settings()
+        if done and dlg.result:
+            self.pos.setText(str(dlg.result.pos))
+            self._preview()
+
     def settings(self) -> dict:
         return {"mrk": self.mrk.text().strip(), "pos": self.pos.text().strip(),
-                "crs": FRAMES[self.frame.currentText()]}
+                "crs": FRAMES[self.frame.currentText()], "rtklib": self.rtklib}

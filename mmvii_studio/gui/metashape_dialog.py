@@ -257,7 +257,7 @@ class AlignWorker(QObject):
         except ms.MetashapeError as e:
             self.failed.emit(str(e), e.log)
         except Exception as e:  # missing binary, bad CRS, ...
-            self.failed.emit(f"{type(e).__name__}: {e}", "")
+            self.failed.emit(f"{type(e).__name__}: {e}", getattr(e, "log", ""))
         else:
             self.finished.emit(res)
 
