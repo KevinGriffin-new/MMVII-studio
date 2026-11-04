@@ -92,7 +92,7 @@ def hillshade(dem: np.ndarray, resolution: float, azimuth: float = 315, altitude
 
 _PLY_TYPES = {"char": "i1", "int8": "i1", "uchar": "u1", "uint8": "u1", "short": "i2", "int16": "i2",
               "ushort": "u2", "uint16": "u2", "int": "i4", "int32": "i4", "uint": "u4", "uint32": "u4",
-              "float": "f4", "float32": "f4", "double": "f8", "float64": "f8"}
+              "half": "f2", "float": "f4", "float32": "f4", "double": "f8", "float64": "f8"}
 NOT_COLOUR = {"x", "y", "z", "nx", "ny", "nz", "alpha", "confidence", "class", "classification",
               "intensity", "scalar_confidence", "scalar_classification"}
 
@@ -109,7 +109,9 @@ class PointCloud:
 
 
 def read_ply(path: Path, max_points: int | None = None, seed: int = 0) -> PointCloud:
-    """Vertices of a binary little-endian or ASCII PLY. With max_points, a random subsample."""
+    """Vertices of a binary little-endian or ASCII PLY. With max_points, a random subsample.
+    A repeated property name gets a suffix (color, color_2, ...): Metashape names every band
+    but red, green and blue "color"."""
     with open(path, "rb") as f:
         if f.readline().strip() != b"ply":
             raise ValueError(f"{path} is not a PLY file")
@@ -130,7 +132,10 @@ def read_ply(path: Path, max_points: int | None = None, seed: int = 0) -> PointC
                 if words[1] == "list":
                     cur[2].append((words[-1], None))
                 else:
-                    cur[2].append((words[2], _PLY_TYPES[words[1]]))
+                    name, k = words[2], 2
+                    while any(name == n for n, _ in cur[2]):
+                        name, k = f"{words[2]}_{k}", k + 1
+                    cur[2].append((name, _PLY_TYPES[words[1]]))
             elif words[0] == "end_header":
                 break
         offset = f.tell()
@@ -163,20 +168,19 @@ def _header_lines(path: Path) -> int:
     return 0
 
 
-def write_ply(path: Path, xyz: np.ndarray, props: dict[str, np.ndarray] | None = None):
-    """Binary little-endian PLY of vertices (used by tests and the fake Metashape)."""
-    props = props or {}
-    names = [("x", "f8"), ("y", "f8"), ("z", "f8")] + [(k, np.asarray(a).dtype.str[1:]) for k, a in props.items()]
+def write_ply(path: Path, xyz: np.ndarray, props=None):
+    """Binary little-endian PLY of vertices (used by tests and the fake Metashape). props: a dict
+    or (name, values) pairs, which may repeat a name as Metashape does."""
+    props = list(props.items()) if isinstance(props, dict) else list(props or [])
+    cols = [("x", xyz[:, 0]), ("y", xyz[:, 1]), ("z", xyz[:, 2])] + [(k, np.asarray(a)) for k, a in props]
     rev = {v: k for k, v in _PLY_TYPES.items() if k in ("char", "uchar", "short", "ushort", "int", "uint",
                                                           "float", "double")}
-    dtype = np.dtype([(k, "<" + t) for k, t in names])
-    v = np.zeros(len(xyz), dtype=dtype)
-    for i, c in enumerate("xyz"):
-        v[c] = xyz[:, i]
-    for k, a in props.items():
-        v[k] = a
+    types = ["f8"] * 3 + [a.dtype.str[1:] for _, a in props]
+    v = np.zeros(len(xyz), dtype=np.dtype([(f"c{i}", "<" + t) for i, t in enumerate(types)]))
+    for i, (_, a) in enumerate(cols):
+        v[f"c{i}"] = a
     head = ["ply", "format binary_little_endian 1.0", f"element vertex {len(xyz)}"]
-    head += [f"property {rev[t]} {k}" for k, t in names] + ["end_header"]
+    head += [f"property {rev[t]} {k}" for (k, _), t in zip(cols, types)] + ["end_header"]
     with open(path, "wb") as f:
         f.write(("\n".join(head) + "\n").encode())
         f.write(v.tobytes())
@@ -185,7 +189,11 @@ def write_ply(path: Path, xyz: np.ndarray, props: dict[str, np.ndarray] | None =
 def cloud_colours(pc: PointCloud, bands: list[str]) -> tuple[np.ndarray, str]:
     """n x 3 colours (0..1) for drawing a cloud, and what they show. Colour properties are read
     as the run's bands in order when their numbers match: NDVI where there are NIR and Red,
-    natural colour where there are Red, Green and Blue, else the first band in grey."""
+    natural colour where there are Red, Green and Blue, else the first band in grey.
+
+    Metashape 2.3 writes one property per band in the cloud's band order, named red, green or
+    blue when the band's name is that (ignoring case) and "color" otherwise, so only the order
+    identifies NIR or red edge (read from its PLY exporter)."""
     from matplotlib import colormaps
     names = pc.colour_props()
     by_band = dict(zip(bands, names)) if bands and len(names) == len(bands) else {}

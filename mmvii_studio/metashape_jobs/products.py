@@ -153,7 +153,8 @@ def run(job, out, log, result):
             p, format=Metashape.PointCloudFormatLAS, save_point_confidence=True, **crs_kw))
         if f:
             cloud["files"]["las"] = f
-    # For Studio's 3D view: binary PLY with every band's colour as stored (not 8-bit RGB)
+    # For Studio's 3D view: binary PLY with every band's colour as stored (not 8-bit RGB), one
+    # property per band in band order, named red/green/blue or else "color" (geodata.read_ply)
     f = export("cloud.ply", lambda p: chunk.exportPointCloud(
         p, format=Metashape.PointCloudFormatPLY, binary=True, save_point_normal=False, save_point_intensity=False,
         save_point_classification=False, save_point_confidence=False, colors_rgb_8bit=False, **crs_kw))

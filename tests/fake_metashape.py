@@ -38,8 +38,10 @@ if job["task"] == "products":
                       + [np.where(xx > 0, 65535, 0).astype(np.uint16)])
     geotiff("orthomosaic_preview.tif", ortho, rgb=bands == ["RGB"])
     xyz = np.column_stack([491000 + np.arange(100.0), 5455000 + np.zeros(100), 50 + np.zeros(100)])
-    write_ply(out / "cloud.ply", xyz, {b.lower(): np.full(100, 1000 * (k + 1), np.uint16)
-                                       for k, b in enumerate(["red", "green", "blue"] if bands == ["RGB"] else bands)})
+    # Like Metashape: a band is named red, green or blue if it is called that, else "color"
+    names = ["red", "green", "blue"] if bands == ["RGB"] else bands
+    write_ply(out / "cloud.ply", xyz, [(b.lower() if b.lower() in ("red", "green", "blue") else "color",
+                                        np.full(100, 1000 * (k + 1), np.uint16)) for k, b in enumerate(names)])
     raster = {"resolution": 0.5, "width": 30, "height": 20}
     products = [{"name": "Point cloud", "kind": "cloud", "files": {"ply": "cloud.ply"}, "info": {"points": 100, "bands": job["bands"]}},
                 {"name": "DSM", "kind": "dem", "files": {"preview": "dsm_preview.tif"}, "info": {**raster, "min": 50.0, "max": 54.0}},

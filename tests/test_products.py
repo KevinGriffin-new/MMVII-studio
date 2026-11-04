@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from matplotlib import colormaps
 from PIL import Image
 from pyproj import CRS
 
@@ -178,9 +179,11 @@ def test_build_products_and_read_previews(tmp_path):
 
     pc = geodata.read_ply(res.get("Point cloud").path(res.out_dir, "ply"))
     assert pc.total == 100 and pc.xyz[3].tolist() == [491003.0, 5455000.0, 50.0]
-    assert pc.colour_props() == ["blue", "green", "red", "rededge", "nir"]
+    assert pc.colour_props() == ["blue", "green", "red", "color", "color_2"]
     rgb, how = geodata.cloud_colours(pc, rig)
     assert rgb.shape == (100, 3) and "NDVI" in how
+    v = (5000 - 3000) / 8000  # NIR is the 5th band, red the 3rd
+    assert np.allclose(rgb[0], colormaps["RdYlGn"]((v + 1) / 2)[:3])
     sub = geodata.read_ply(res.get("Point cloud").path(res.out_dir, "ply"), max_points=10)
     assert len(sub.xyz) == 10 and sub.total == 100
 
