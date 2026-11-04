@@ -19,12 +19,14 @@ from .. import geodata
 from .. import lens as lensmod
 from .. import metashape as ms
 from .. import mmvii
+from .. import ortho as orthomod
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
 from .lens_view import LensView
 from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
+from .ortho_dialog import OrthoDialog
 from .products_view import ProductsView
 from .scene_view import SceneCamera, SceneView
 
@@ -118,6 +120,7 @@ class MainWindow(QMainWindow):
         self.ms_comparison: cmpmod.Comparison | None = None
         self.ms_worker: AlignWorker | None = None
         self.ms_running = False
+        self.ms_tag = "Metashape"  # what the running worker is, for its log lines and errors
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
 
@@ -185,6 +188,9 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.act_ms_compare = self._action(m, "Compare with &MMVII orientation…", self.metashape_compare)
 
+        m = self.menuBar().addMenu("&Ortho")
+        self.act_ortho = self._action(m, "&Orthorectify the aligned images on a DEM…", self.orthorectify)
+
         m = self.menuBar().addMenu("&View")
         for d in (self.images_dock, self.gcp_dock, self.log_dock):
             m.addAction(d.toggleViewAction())
@@ -213,6 +219,9 @@ class MainWindow(QMainWindow):
         self.act_ms_compare.setEnabled(self.ms_result is not None)
         self.act_ms_products.setEnabled(self.ms_result is not None and not running
                                         and (self.ms_result.out_dir / "project.psx").is_file())
+        georef = self.ms_result is not None and self.ms_result.info.get("georeferenced", True) \
+            and not self.ms_result.info.get("local_frame")
+        self.act_ortho.setEnabled(georef and not running)
 
     def append_log(self, text: str):
         self.log.appendPlainText(text.rstrip())
@@ -327,9 +336,9 @@ class MainWindow(QMainWindow):
                                           out_dir=ms.band_out_dir(p.root, band), settings=dlg.settings(),
                                           scalebars=dlg.scale_bars(), **extra), self._metashape_done)
 
-    def _start_metashape(self, worker: AlignWorker, done):
+    def _start_metashape(self, worker: AlignWorker, done, tag: str = "Metashape"):
         # Keep the worker referenced after it finishes: its thread may still be unwinding.
-        self.ms_worker = worker
+        self.ms_worker, self.ms_tag = worker, tag
         worker.log.connect(self._metashape_log)
         worker.finished.connect(done)  # bound slots run in the GUI thread
         worker.failed.connect(self._metashape_failed)
@@ -362,11 +371,40 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.products_view)
         self._update_actions()
 
+    def orthorectify(self):
+        res = self.ms_result
+        label = res.info.get("label") or res.out_dir.name
+        dems = []
+        if self.ms_products is not None:
+            for p in self.ms_products.products:
+                path = p.path(self.ms_products.out_dir, "tif") or p.path(self.ms_products.out_dir, "preview")
+                if p.kind == "dem" and path and path.is_file():
+                    dems.append((f"Metashape {p.name}", path))
+        dlg = OrthoDialog(label, dems, self._units(), self.project.root, self)
+        if not dlg.exec():
+            return
+        s = dlg.settings()
+        self.append_log(f"Ortho: orthorectifying the {label} images on {s.dem_label}…")
+        self._start_metashape(AlignWorker(orthomod.orthorectify, align_dir=res.out_dir, root=self.project.root,
+                                          crs=self.project.effective_crs(), settings=s), self._ortho_done, "Ortho")
+
+    def _ortho_done(self, res: ms.ProductsResult):
+        self.ms_running = False
+        self.statusBar().clearMessage()
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.products_view)
+        self._update_actions()
+
+    def _units(self) -> str:
+        hcrs = horizontal(self.project.effective_crs())
+        unit = hcrs.axis_info[0].unit_name if hcrs.axis_info else "metre"
+        return {"metre": "m", "US survey foot": "ftUS", "foot": "ft"}.get(unit, unit)
+
     def _metashape_log(self, line: str):
         # progress lines come every 10 %; keep the log readable
         if not line.endswith("%") or line.endswith(" 0%") or line.endswith("100%"):
-            self.append_log(f"  [Metashape] {line}")
-        self.statusBar().showMessage(f"Metashape: {line}")
+            self.append_log(f"  [{self.ms_tag}] {line}")
+        self.statusBar().showMessage(f"{self.ms_tag}: {line}")
 
     def metashape_cancel(self):
         if self.ms_running:
@@ -394,8 +432,8 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         if log:
             self.append_log(log)
-        self.append_log(f"Metashape failed: {message}")
-        QMessageBox.critical(self, "Metashape", f"{message}\n\nSee the log for details.")
+        self.append_log(f"{self.ms_tag} failed: {message}")
+        QMessageBox.critical(self, self.ms_tag, f"{message}\n\nSee the log for details.")
         self._update_actions()
 
     def metashape_compare(self):
@@ -441,9 +479,13 @@ class MainWindow(QMainWindow):
                 self.ms_products = ms.read_products(ms.products_dir(out))
             except (OSError, ValueError, KeyError) as e:
                 self.append_log(f"Cannot read Metashape products in {ms.products_dir(out)}: {e}")
-        hcrs = horizontal(self.project.effective_crs())
-        unit = hcrs.axis_info[0].unit_name if hcrs.axis_info else "metre"
-        self.products_view.set_result(self.ms_products, {"metre": "m", "US survey foot": "ftUS", "foot": "ft"}.get(unit, unit))
+        studio = None
+        if self.ms_result is not None:
+            try:
+                studio = orthomod.read_studio(out)
+            except (OSError, ValueError, KeyError) as e:
+                self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(out)}: {e}")
+        self.products_view.set_result(orthomod.merge_products(self.ms_products, studio), self._units())
         sensors = (self.ms_result.info.get("sensors") or []) if self.ms_result else []
         self.lens_view.set_metashape(band if self.ms_result else "",
                                      lensmod.calibration_files(out, sensors) if self.ms_result else [])

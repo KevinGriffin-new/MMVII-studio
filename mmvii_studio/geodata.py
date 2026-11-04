@@ -9,29 +9,63 @@ from pathlib import Path
 import numpy as np
 
 DEM_NODATA = -32767.0  # what products.py asks Metashape to write
-_GEO_PIXEL_SCALE, _GEO_TIEPOINT = 33550, 33922
+_GEO_PIXEL_SCALE, _GEO_TIEPOINT, _GEO_KEYS = 33550, 33922, 34735
+_PROJECTED_CS, _GEOGRAPHIC_CS, _VERTICAL_CS = 3072, 2048, 4096
 
 
 @dataclass
 class Raster:
     data: np.ndarray  # rows x cols x bands, float32, NaN where there is no data
     extent: tuple[float, float, float, float]  # left, right, bottom, top in the CRS units
+    epsg: int | None = None  # projected or geographic CRS from the GeoKeys, if given
 
     @property
     def resolution(self) -> float:
         return (self.extent[1] - self.extent[0]) / self.data.shape[1]
 
+    @property
+    def resolution_y(self) -> float:
+        return (self.extent[3] - self.extent[2]) / self.data.shape[0]
 
-def read_geotiff(path: Path, nodata: float | None = None) -> Raster:
+    def sample(self, x: np.ndarray, y: np.ndarray, band: int = 0) -> np.ndarray:
+        """Bilinear value at map coordinates; NaN outside or next to no data."""
+        g = self.data[:, :, band]
+        rows, cols = g.shape
+        fx = (np.asarray(x) - self.extent[0]) / self.resolution - 0.5
+        fy = (self.extent[3] - np.asarray(y)) / self.resolution_y - 0.5
+        inside = (fx >= -0.5) & (fx <= cols - 0.5) & (fy >= -0.5) & (fy <= rows - 0.5)
+        fx, fy = np.clip(fx, 0, cols - 1), np.clip(fy, 0, rows - 1)
+        x0 = np.minimum(fx.astype(int), max(cols - 2, 0))
+        y0 = np.minimum(fy.astype(int), max(rows - 2, 0))
+        x1, y1 = np.minimum(x0 + 1, cols - 1), np.minimum(y0 + 1, rows - 1)
+        ax, ay = fx - x0, fy - y0
+        v = ((g[y0, x0] * (1 - ax) + g[y0, x1] * ax) * (1 - ay) + (g[y1, x0] * (1 - ax) + g[y1, x1] * ax) * ay)
+        return np.where(inside, v, np.nan)
+
+
+def _geokey(keys, key: int) -> int | None:
+    if not keys or len(keys) < 4:
+        return None
+    for k in range(4, 4 + 4 * keys[3], 4):
+        if keys[k] == key and keys[k + 1] == 0:
+            return int(keys[k + 3])
+    return None
+
+
+def read_geotiff(path: Path, nodata: float | None = None, max_pixels: int | None = None) -> Raster:
     """A GeoTIFF as float32 with NaN for no data: nodata values, and pixels whose alpha band
-    (the last extra sample, after the colour or spectral bands) is 0."""
+    (the last extra sample, after the colour or spectral bands) is 0. With max_pixels, the
+    largest overview (pyramid level) that has at most that many pixels, if the file has one."""
     import tifffile
     with tifffile.TiffFile(path) as tif:
         page = tif.pages[0]
-        data = page.asarray()
         tags = page.tags
         scale = tags[_GEO_PIXEL_SCALE].value if _GEO_PIXEL_SCALE in tags else (1.0, 1.0, 0.0)
         tie = tags[_GEO_TIEPOINT].value if _GEO_TIEPOINT in tags else (0, 0, 0, 0.0, 0.0, 0.0)
+        keys = tags[_GEO_KEYS].value if _GEO_KEYS in tags else None
+        epsg = _geokey(keys, _PROJECTED_CS) or _geokey(keys, _GEOGRAPHIC_CS)
+        if epsg == 32767:  # user-defined
+            epsg = None
         # Extra samples are spectral bands (unspecified) or alpha (associated / unassociated)
         kinds = list(page.extrasamples or ())
         alpha = 0
@@ -39,6 +73,15 @@ def read_geotiff(path: Path, nodata: float | None = None) -> Raster:
             kinds.pop()
             alpha += 1
         planar = page.planarconfig == tifffile.PLANARCONFIG.SEPARATE
+        series = tif.series[0]
+        level = series
+        if max_pixels is not None:
+            for lv in series.levels:
+                level = lv
+                if lv.pages[0].imagewidth * lv.pages[0].imagelength <= max_pixels:
+                    break
+        data = level.asarray()
+        factor = page.imagewidth / level.pages[0].imagewidth
     if data.ndim == 2:
         data = data[:, :, None]
     elif planar:
@@ -51,8 +94,46 @@ def read_geotiff(path: Path, nodata: float | None = None) -> Raster:
     if nodata is not None:
         out[out == nodata] = np.nan
     rows, cols = out.shape[:2]
+    sx, sy = scale[0] * factor, scale[1] * factor
     left, top = tie[3] - tie[0] * scale[0], tie[4] + tie[1] * scale[1]
-    return Raster(out, (left, left + cols * scale[0], top - rows * scale[1], top))
+    return Raster(out, (left, left + cols * sx, top - rows * sy, top), epsg)
+
+
+def write_geotiff(path: Path, data: np.ndarray, extent: tuple[float, float, float, float],
+                  epsg: int | None = None, vertical_epsg: int | None = None, alpha: np.ndarray | None = None,
+                  geographic: bool = False, tile: int | None = 256):
+    """data: rows x cols x bands. Bands are written as Metashape does (extra samples after the
+    first, RGB when there are 3 uint8 bands), then an unassociated alpha band where alpha is given."""
+    import tifffile
+    if data.ndim == 2:
+        data = data[:, :, None]
+    rows, cols, n = data.shape
+    rgb = n == 3 and data.dtype == np.uint8
+    if alpha is not None:
+        top_value = np.iinfo(data.dtype).max if np.issubdtype(data.dtype, np.integer) else 1
+        data = np.dstack([data, np.where(alpha, top_value, 0).astype(data.dtype)])
+    left, right, bottom, top = extent
+    keys = [1, 1, 0, 0]
+    entries = [(1024, 0, 1, 2 if geographic else 1), (1025, 0, 1, 1)]  # model type, PixelIsArea
+    if epsg:
+        entries.append((_GEOGRAPHIC_CS if geographic else _PROJECTED_CS, 0, 1, epsg))
+    if vertical_epsg:
+        entries.append((_VERTICAL_CS, 0, 1, vertical_epsg))
+    for e in entries:
+        keys += list(e)
+    keys[3] = len(entries)
+    tags = [(_GEO_PIXEL_SCALE, 12, 3, ((right - left) / cols, (top - bottom) / rows, 0.0), False),
+            (_GEO_TIEPOINT, 12, 6, (0, 0, 0, left, top, 0.0), False),
+            (_GEO_KEYS, 3, len(keys), tuple(keys), False)]
+    nb = data.shape[2]
+    extra = None
+    if nb > (3 if rgb else 1):
+        extra = ["unspecified"] * (nb - (3 if rgb else 1) - (alpha is not None)) + (
+            ["unassalpha"] if alpha is not None else [])
+    kw = {"tile": (tile, tile)} if tile and rows >= tile and cols >= tile else {}
+    tifffile.imwrite(path, data if nb > 1 else data[:, :, 0], extratags=tags, compression="zlib",
+                     extrasamples=extra, photometric="rgb" if rgb else "minisblack",
+                     planarconfig="contig" if nb > 1 else None, bigtiff=data.nbytes > 2 ** 31, **kw)
 
 
 def stretch(band: np.ndarray, lo: float = 2, hi: float = 98) -> np.ndarray:

@@ -58,6 +58,34 @@ depth maps and the dense cloud build but DEMs and every export need a licence.
 - On Windows keep the project path short: Metashape's Python does not handle paths over 260
   characters, and Studio refuses to start a run that would hit that limit.
 
+## Orthorectification (Studio's own)
+
+*Ortho ▸ Orthorectify…* makes an ortho without Metashape's Build Orthomosaic, by differential
+rectification (GEOM 3071 week 9). It uses the poses and calibrations of the Metashape alignment
+shown and an elevation model, which can be Metashape's DSM or DTM, any GeoTIFF in the project
+CRS (e.g. LidarBC), or a level plane. For each output cell:
+
+1. The cell's height comes from the DEM.
+2. The ground point goes through geocentric coordinates into each camera's east/north/up frame,
+   since Metashape's rotations are relative to true north, not grid north.
+3. The point is projected with Metashape's frame lens model.
+4. Seamlines are nearest nadir: the cell comes from the image whose centre is closest.
+5. That image is resampled by nearest neighbour, bilinear or cubic convolution.
+
+A DTM gives a standard ortho. A DSM also corrects buildings and trees, but nothing tests for
+occlusion, so it is not a full true ortho. A level plane leaves the relief displacement, which
+shows as breaks at the seamlines. Cameras and DEM must use the same heights: *Add to DEM heights*
+takes the geoid undulation for an orthometric DEM.
+
+The output goes to `Metashape-Reference/<band>/Studio-Ortho/`:
+- `ortho_<dem>.tif`: a GeoTIFF with an alpha band, plus a preview
+- `source_<dem>.tif`: the image used for each cell (0 = none)
+- `result.json`
+
+The Products tab shows these orthos next to Metashape's, with *Seamlines* and *Source image per
+cell* views. Not yet supported: colour balancing, occlusion handling, MMVII orientations, and the
+slave bands of a multispectral rig (only the master band is used).
+
 ## Run
 
 Needs a built MMVII (https://github.com/micmac-V2/MMVII). From this folder (the repo root

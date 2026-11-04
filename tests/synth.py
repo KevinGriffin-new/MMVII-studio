@@ -124,11 +124,13 @@ def terrain(x, y, e0=491000.0, n0=5455000.0, relief=6.0):
 
 def make_textured_flight(root: Path, rows=3, cols=5, height=50.0, spacing=(15.0, 12.0),
                          size=(800, 600), f_px=700.0, pixel_mm=0.004, seed=1,
-                         e0=491000.0, n0=5455000.0, crs="EPSG:32610"):
+                         e0=491000.0, n0=5455000.0, crs="EPSG:32610", return_texture=False):
     """Nadir images of a textured, hilly ground (see terrain()), with GPS EXIF. Metashape aligns them.
+    Image x runs grid east and image y grid south.
 
     Writes truth.csv with the true camera centres (name, x, y, z) in crs, ellipsoidal heights.
-    Returns the list of (name, x, y, z).
+    Returns the list of (name, x, y, z); with return_texture, also the ground texture (rows x
+    cols x 3, row 0 north) and its (left, top, pixel size).
     """
     import numpy as np
     from pyproj import Transformer
@@ -164,7 +166,7 @@ def make_textured_flight(root: Path, rows=3, cols=5, height=50.0, spacing=(15.0,
             Image.fromarray(tex[tj, ti]).save(root / name, exif=ex, quality=92)
             truth.append((name, x, y, z))
     (root / "truth.csv").write_text("name,x,y,z\n" + "".join(f"{n},{x!r},{y!r},{z!r}\n" for n, x, y, z in truth))
-    return truth
+    return (truth, tex, (xmin, ymax, gsd)) if return_texture else truth
 
 
 GCP_CSV = """Label,Easting,Northing,Elevation,Description

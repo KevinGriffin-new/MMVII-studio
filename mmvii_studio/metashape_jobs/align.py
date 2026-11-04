@@ -23,7 +23,7 @@ import Metashape
 
 CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
                   "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll",
-                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33"]
+                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33", "sensor"]
 
 
 class Log:
@@ -271,6 +271,7 @@ def run(job, out, log, result):
                    "tie_points": len(chunk.tie_points.points) if chunk.tie_points else 0})
     log.write("Aligned %d of %d images" % (n_aligned, len(masters(chunk))))
 
+    sensor_index = {sn.key: i for i, sn in enumerate(chunk.sensors)}  # i of calibration-i.xml
     with open(os.path.join(out, "cameras.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(CAMERA_COLUMNS)
@@ -283,7 +284,8 @@ def run(job, out, log, result):
                        + [fmt(v) for v in (ref if ref is not None else (None,) * 3)]
                        + [fmt(v) for v in (est or (None,) * 3)]
                        + [fmt(v) for v in (ypr or (None,) * 3)]
-                       + [fmt(v) for v in (rot or (None,) * 9)])
+                       + [fmt(v) for v in (rot or (None,) * 9)]
+                       + [str(sensor_index.get(cam.sensor.key, "")) if cam.sensor else ""])
 
     export("cameras.xml", lambda p: chunk.exportCameras(p, format=Metashape.CamerasFormatXML))
     for i, sensor in enumerate(chunk.sensors):

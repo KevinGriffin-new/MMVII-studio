@@ -145,6 +145,7 @@ class MSCamera:
     # Camera-to-world rotation, row-major. Columns: camera x (right), y (down), z (viewing
     # direction) in east/north/up, or in the local frame. None in results from before 2026-10.
     rot: tuple[float, ...] | None = None
+    sensor: int | None = None  # index into result.json "sensors" (calibration-N.xml); None before 2026-11
 
     @property
     def gps_error(self) -> float | None:
@@ -348,13 +349,14 @@ def read_cameras_csv(path: Path) -> list[MSCamera]:
             cams.append(MSCamera(label=row["label"], path=row["path"], enabled=row["enabled"] == "1",
                                  aligned=row["aligned"] == "1", quality=num(row["quality"]),
                                  ref=triple(row, "ref"), est=triple(row, "est"),
-                                 ypr=triple(row, "est", ("yaw", "pitch", "roll")), rot=rotation(row)))
+                                 ypr=triple(row, "est", ("yaw", "pitch", "roll")), rot=rotation(row),
+                                 sensor=int(row["sensor"]) if row.get("sensor") not in (None, "") else None))
     return cams
 
 
 CAMERA_COLUMNS = ["label", "path", "enabled", "aligned", "quality", "ref_x", "ref_y", "ref_z",
                   "est_x", "est_y", "est_z", "est_yaw", "est_pitch", "est_roll",
-                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33"]
+                  "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33", "sensor"]
 
 
 # ---------------- Products: point cloud, DEM, orthomosaic (the book's parts 2 and 3) ----------------
