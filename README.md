@@ -178,8 +178,29 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
 .venv/bin/python -m mmvii_studio [project-folder]
 ```
 
-Studio looks for MMVII in `$MMVII_BIN`, then on `PATH`, then in `../bin/MMVII` (when
-`studio/` sits inside an MMVII checkout).
+Choose a local executable with **MMVII ▸ Executable…**; the selection is saved in
+Studio's existing per-user `QSettings("MMVII", "Studio")` store. Discovery order is an
+explicit backend job path, `$MMVII_BIN`, the saved preference, `PATH`, then `../bin/MMVII`
+(when `studio/` sits inside an MMVII checkout). Clearing the preference restores automatic
+discovery. Invalid configured paths stop the job instead of selecting another installation.
+`MMVII_BIN` still overrides the preference; no machine-specific path is hardcoded.
+
+**MMVII ▸ Diagnostics (offline)…** reads the binary's command inventory without running
+photogrammetry or requesting a licence (`--version` is not used). A listed command does
+**not** imply that Studio has an integrated alignment/depth workflow. Unknown inventory
+formats remain unknown.
+
+The existing **Import ▸ Ground control points…** now runs in a background Qt worker,
+streams its log, supports **MMVII ▸ Cancel job**, and records a separate local job log and
+manifest under `Studio-MMVII/jobs/`. Success requires fresh, parseable output with the
+requested GCP names and finite coordinates. Cancelled/failed jobs may leave partial outputs;
+they are not reported as successful. Project switching is disabled during an MMVII job.
+
+Native MMVII jobs need no Metashape, licence server or network; automatic PROJ network
+access is disabled for the subprocess (required grids must already be installed). Metashape
+remains an optional, separately licensed reference provider. This patch does **not** implement
+raw-photo alignment, orientation from imported tracks, or depth reconstruction.
+See [native MMVII workflow status and job API](docs/MMVII-native.md) for limits and next steps.
 
 The project folder is the folder holding the images (subfolders such as MicaSense
 `0000SET/000/` are scanned too). Studio writes `studio.json` and, through MMVII,
