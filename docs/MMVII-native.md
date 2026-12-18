@@ -1,0 +1,115 @@
+# Native MMVII foundation (offline)
+
+This is execution infrastructure, **not** a complete native photogrammetry pipeline.
+No Metashape executable, GPU or licence is needed for the MMVII runner or fake-process tests.
+The native runner uses argument vectors, never a shell; it does not fetch software, grids,
+models or licences. `PROJ_NETWORK=OFF` is set for that subprocess only. Install binaries
+and required projection grids in advance. This is not a sandbox for an arbitrary executable.
+No Metashape licensing or reference jobs are changed.
+
+## Executable and diagnostics
+
+Use **MMVII ▸ Executable…** to browse to the actual local executable, not its installation
+folder. The preference persists in `QSettings("MMVII", "Studio")`, key `executables/mmvii`.
+The backend works without a QApplication/display; QtCore is only needed for that store.
+Precedence: explicit `exe=` > `MMVII_BIN` > saved path > PATH > repository-relative bin.
+An invalid explicit/env/saved choice fails closed with its source in the diagnostic. A bad
+`MMVII_BIN` no longer silently falls through to a different installation. Clear the saved
+path to return to auto discovery. Windows batch scripts are not accepted as executables.
+
+**MMVII ▸ Diagnostics (offline)…** invokes `MMVII` **with no arguments** from a temporary
+working directory, with a 10-second timeout and cancellation. This listing convention is
+implemented by [upstream src/main.cpp](https://github.com/micmac-V2/MMVII/blob/main/src/main.cpp).
+It avoids unsupported `--version` and does not execute listed workload commands. ANSI colour
+is stripped and inventory lines (`name => description`, `name: description`) are recognized;
+unrecognized or failed listings remain unknown. The raw output is visible in the log.
+A listing is not validation of a command's argument schema or completeness.
+
+## Actual workflow status
+
+| Workflow | Studio status |
+| --- | --- |
+| Image metadata, GCP reference setup | Existing support |
+| Native `ImportGCP` | Background, cancellable, logged; validates newly written XML, requested names and finite coordinates |
+| Display/compare independently produced MMVII orientations | Existing read-only support; does not compute orientation |
+| Raw photos to usable feature matches and alignment | **Unsupported** |
+| Orientation/bundle adjustment from imported tracks | **Not implemented** in Studio; needs validated inputs and command schemas |
+| Native depth, multi-view cloud, DSM, orthomosaic | **Unsupported** |
+| Legacy MicMac or external stereo provider | Not configured, probed or silently invoked |
+| Metashape reference alignment/products | Optional, separate provider; unchanged |
+
+Upstream has native calibration/orientation/bundle-adjustment commands, but names alone do
+not create a verified Studio workflow. In particular:
+
+- [Relative/global orientation pipeline](https://github.com/micmac-V2/MMVII/blob/main/src/PoseEstim/cAppli_OriRelPipeline.cpp)
+  needs calibration and independently generated/imported tie-point tracks.
+- [Basic feature matcher](https://github.com/micmac-V2/MMVII/blob/main/src/MatchTieP/cAppliMatchTiePBasic.cpp)
+  is incomplete as an end-to-end usable match exporter in the investigated version.
+- [Epipolar dense-match driver](https://github.com/micmac-V2/MMVII/blob/main/src/DenseMatch/EpipGenDenseMatch.cpp)
+  calls legacy MicMac utilities or an external matcher. Pairwise disparity is not a complete
+  native multi-view reconstruction.
+
+These are implementation observations, not promises that every upstream revision behaves
+identically. No guessed orientation CLI or automatic legacy fallback is exposed here.
+
+## Job API and lifecycle
+
+`mmvii.run_job(args, cwd, *, exe=None, cancel=None, on_log=None, job_dir=None,
+expected_outputs=(), validate_outputs=None, timeout=600)` returns a `JobResult`.
+Run it on a worker thread; `on_log` is called there with decoded **chunks**, not necessarily
+whole lines. Callbacks must be quick/nonblocking; GUI code uses queued Qt signals.
+Cancellation uses a `threading.Event`, so it does not depend on a worker's Qt event loop.
+The GUI uses this backend for GCP import and diagnostics. Closing during a job requests
+cancellation and defers closing until cleanup completes; close again afterward.
+
+- stdout and stderr share a regular log file, so neither noisy output nor a descendant
+  inheriting stdout can fill a pipe and deadlock the worker. UTF-8 is decoded incrementally,
+  replacing invalid bytes. In-memory capture is the last 2 Mi characters; the log is complete.
+- A POSIX child starts in a new session/process group. Cleanup sends TERM then KILL to that
+  group, including remaining descendants even after the parent exits. Deliberately detached
+  processes that create another session are outside that POSIX ownership boundary.
+- Windows uses a kill-on-close Job Object. The process starts suspended, is assigned before
+  it can spawn children, and its initial thread is resumed using Win32 APIs. Assignment/resume
+  failure aborts the job rather than running without process ownership. This needs real Windows
+  validation; no Windows host was used for this patch's tests.
+- Cancellation, timeout, nonzero exit, launch errors and callback/validation exceptions are
+  failures, never success. The parent is reaped and its owned descendants stopped. Callbacks
+  cannot be forcibly preempted while executing Python; they must not block.
+- `expected_outputs` must be nonempty files created/changed since the start. For semantic
+  validation, supply `validate_outputs()` returning validated paths or raising an exception.
+  Relative output paths (including callback results) resolve against the job's cwd.
+  GCP import additionally checks changed XML and read-back. No output is deleted on failure.
+- `job_dir` is created exclusively: existing logs are never overwritten. Its `output.log` and
+  atomic `manifest.json` record argv, cwd, native provider, PID when available, start time
+  (ISO UTC), elapsed seconds, exit code, terminal status, error and validated output paths.
+  The manifest is not a resumable pipeline checkpoint. Without `job_dir`, logs are temporary.
+- Existing `mmvii.run(args, cwd, timeout)` calls still return the full combined text and accept
+  the new keyword options. Unlike `run_job`, that compatibility wrapper loads the full log
+  into memory. `MMVIIError.cmd`/`.output` remain available. Timeouts now raise `MMVIITimeout`
+  (also a `subprocess.TimeoutExpired`, preserving existing catches); cancellation raises
+  `MMVIICancelled`, both `MMVIIError` subclasses.
+
+Job logs contain local filenames and argv, not environment dumps or credentials. Review them
+before sharing. They stay on disk until explicitly removed by the user. Cancellation is not
+transactional: a command may already have changed its output files; retain backups if needed.
+
+## Validation and next milestones
+
+Run the suite from the repository root after installing `.[test]`:
+
+```bash
+QT_QPA_PLATFORM=offscreen python -m pytest -q
+```
+
+New backend tests use local fake Python subprocesses, including real child/grandchild trees,
+not a real MMVII, photo dataset or GPU. Qt tests exercise saved preferences, event-loop
+responsiveness, GCP worker wiring, diagnostics, cancellation and closing. Existing real-binary
+roundtrip tests remain conditional; absent binaries/licenses produce skips. A few shebang-based
+fixtures skip on Windows; generic runner/tree tests use Python's actual executable.
+
+Next, independently validate a small imported-track fixture, calibration metadata and native
+orientation/BA schemas. Only then add orientation with parsed camera outputs, accuracy checks,
+timing and reproducible inputs. Separately prove one stereo pair, declare native versus legacy
+or external dependencies, and validate disparity conventions before designing multi-view depth
+products. The same 24-photo Mac dataset can benchmark a real integrated workflow once those
+pieces exist. This patch has not run a real MMVII photo or M1 Max benchmark.

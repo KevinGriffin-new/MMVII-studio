@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from pyproj import CRS
 from pyproj.exceptions import CRSError
@@ -176,17 +179,49 @@ def write_clean_file(points: list[GCP], path: Path, swap_xy: bool = False) -> st
 
 
 def import_with_mmvii(root: Path, set_name: str, points: list[GCP], crs: str,
-                      project_crs: str | None = None, sigma: float | None = None) -> str:
+                      project_crs: str | None = None, sigma: float | None = None, *,
+                      exe: str | None = None, on_log: Callable[[str], None] | None = None,
+                      cancel: threading.Event | None = None, timeout: float = 600) -> str:
     """Create MMVII-PhgrProj/ObjCoordWorld/<set_name> from points. Returns MMVII's output."""
+    root = Path(root).resolve()
     if not re.fullmatch(r"[A-Za-z0-9_\-]+", set_name):
         raise ValueError("Set name may only contain letters, digits, '_' and '-'")
+    if not points:
+        raise ValueError("No ground control points to import")
+    if cancel is not None and cancel.is_set():
+        raise mmvii.MMVIICancelled([], "", reason="cancelled")
+    # Check configuration before creating any project files.
+    executable, _ = mmvii.resolve_executable(exe)
+    folder = root / _GCP_DIR / set_name
+    before = {p: p.stat().st_mtime_ns for p in folder.glob("MesGCP-*.xml")}
     src = root / f"GCP-{set_name}.txt"
     fmt = write_clean_file(points, src, swap_xy=north_first(crs))
     chsys = f"[{crs}]" if not project_crs or project_crs == crs else f"[{crs},{project_crs}]"
     args = ["ImportGCP", src.name, fmt, set_name, f"NameGCP={set_name}", f"ChSys={chsys}"]
     if sigma is not None and "Sxyz" not in fmt:
         args.append(f"Sigma={sigma}")
-    return mmvii.run(args, cwd=root)
+
+    def validate():
+        files = list(folder.glob("MesGCP-*.xml"))
+        changed = [p for p in files if p.stat().st_size and p.stat().st_mtime_ns != before.get(p)]
+        if not changed:
+            raise ValueError("ImportGCP produced no new or updated nonempty MesGCP XML")
+        names = set()
+        for path in changed:
+            for el in ET.parse(path).getroot().iterfind(".//SetGCP/Measures/el"):
+                coords = [float(v) for v in (el.findtext("Pt") or "").split()]
+                if len(coords) != 3 or not all(math.isfinite(v) for v in coords):
+                    raise ValueError("ImportGCP output has invalid coordinates")
+                names.add(_unquote(el.findtext("Name")))
+        # Only changed files count: stale files cannot satisfy the validation.
+        if not {p.name for p in points} <= names:
+            raise ValueError("ImportGCP output is missing requested point names")
+        read_mmvii_set(folder)  # also validates the CRS metadata/read-back contract
+        return changed
+
+    return mmvii.run(args, cwd=root, timeout=timeout, exe=executable, on_log=on_log,
+                     cancel=cancel, job_dir=mmvii.new_job_dir(root, "import-gcp"),
+                     validate_outputs=validate)
 
 
 def _unquote(s: str | None) -> str:

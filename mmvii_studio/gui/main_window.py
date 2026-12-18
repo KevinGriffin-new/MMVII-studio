@@ -27,6 +27,7 @@ from .gcp_dialog import GCPImportDialog
 from .lens_view import LensView
 from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
+from .mmvii_dialog import ExecutableDialog, MMVIIWorker
 from .ortho_dialog import OrthoDialog
 from .ppk_dialog import PPKDialog
 from .products_view import ProductsView
@@ -126,6 +127,8 @@ class MainWindow(QMainWindow):
         self.ms_comparison: cmpmod.Comparison | None = None
         self.ms_worker: AlignWorker | None = None
         self.ms_running = False
+        self.native_worker: MMVIIWorker | None = None
+        self.native_purpose = ""
         self.ms_tag = "Metashape"  # what the running worker is, for its log lines and errors
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
@@ -160,7 +163,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.status_label)
         self._update_actions()
         exe = mmvii.find_mmvii()
-        self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found: set MMVII_BIN.")
+        self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found/invalid: choose MMVII ▸ Executable….")
         exe = ms.find_metashape()
         self.append_log(f"Metashape: {exe}" if exe else "Metashape not found (optional): set METASHAPE_EXE.")
 
@@ -186,6 +189,11 @@ class MainWindow(QMainWindow):
         self.act_scan = self._action(m, "&Scan images", self.scan_images, "Ctrl+I")
         self.act_gcp = self._action(m, "&Ground control points…", self.import_gcps, "Ctrl+G")
         self.act_ppk = self._action(m, "&PPK geotags (DJI MRK + .pos)…", self.import_ppk)
+
+        m = self.menuBar().addMenu("&MMVII")
+        self.act_native_exe = self._action(m, "&Executable…", self.choose_mmvii)
+        self.act_native_probe = self._action(m, "&Diagnostics (offline)…", self.diagnose_mmvii)
+        self.act_native_cancel = self._action(m, "&Cancel job", self.cancel_mmvii)
 
         m = self.menuBar().addMenu("&Metashape")
         self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
@@ -218,11 +226,17 @@ class MainWindow(QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
+        native = self.native_worker is not None
         for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk):
-            a.setEnabled(has)
-        running = self.ms_running
+            a.setEnabled(has and not native)
+        self.act_open.setEnabled(not native)
+        self.recent_menu.setEnabled(not native and not self.recent_menu.isEmpty())
+        self.act_native_exe.setEnabled(not native)
+        self.act_native_probe.setEnabled(not native)
+        self.act_native_cancel.setEnabled(native)
+        running = self.ms_running or native
         self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
-        self.act_ms_cancel.setEnabled(running)
+        self.act_ms_cancel.setEnabled(self.ms_running)
         self.act_ms_compare.setEnabled(self.ms_result is not None)
         self.act_ms_products.setEnabled(self.ms_result is not None and not running
                                         and (self.ms_result.out_dir / "project.psx").is_file())
@@ -311,21 +325,87 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue("lastGCPFile", dlg.path_edit.text())
         set_name = dlg.set_name.text().strip()
-        try:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            out = gcpmod.import_with_mmvii(p.root, set_name, dlg.points, dlg.crs_edit.text(),
-                                           p.crs or None, dlg.sigma.value())
-            self.append_log(out)
-        except mmvii.MMVIIError as e:
-            self.append_log(e.output)
-            QMessageBox.critical(self, "ImportGCP failed", f"{e}\n\nSee the MMVII log for details.")
-        except (FileNotFoundError, ValueError) as e:
-            QMessageBox.critical(self, "Import GCPs", str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
         for w in dlg.warnings:
             self.append_log(f"  {w}")
-        self.refresh_all()
+        self._start_mmvii("GCP import", gcpmod.import_with_mmvii, root=p.root,
+                          set_name=set_name, points=dlg.points, crs=dlg.crs_edit.text(),
+                          project_crs=p.crs or None, sigma=dlg.sigma.value())
+
+    # ---------------- offline MMVII ----------------
+    def choose_mmvii(self):
+        if ExecutableDialog(self.settings, self).exec():
+            try:
+                path, source = mmvii.resolve_executable()
+                self.append_log(f"MMVII binary: {path} ({source})")
+            except FileNotFoundError as e:
+                self.append_log(str(e))
+
+    def diagnose_mmvii(self):
+        self._start_mmvii("Diagnostics", mmvii.probe)
+
+    def _start_mmvii(self, purpose, fn, **kwargs):
+        if self.native_worker is not None:
+            return
+        worker = MMVIIWorker(fn, parent=self, **kwargs)
+        self.native_worker, self.native_purpose = worker, purpose
+        worker.log.connect(self._mmvii_log)
+        worker.succeeded.connect(self._mmvii_done)
+        worker.failed.connect(self._mmvii_failed)
+        worker.cancelled.connect(self._mmvii_cancelled)
+        worker.finished.connect(self._mmvii_finished)
+        self._update_actions()
+        worker.start()
+
+    def _mmvii_log(self, text):
+        # on_log supplies chunks, which may split a line. Insert rather than append.
+        cursor = self.log.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(text)
+        # maxBlockCount alone does not bound one huge unterminated progress line.
+        excess = self.log.document().characterCount() - 2 * 1024 * 1024
+        if excess > 0:
+            cursor.movePosition(cursor.MoveOperation.Start)
+            cursor.movePosition(cursor.MoveOperation.Right, cursor.MoveMode.KeepAnchor, excess)
+            cursor.removeSelectedText()
+            cursor.movePosition(cursor.MoveOperation.End)
+        self.log.setTextCursor(cursor)
+        self.log.ensureCursorVisible()
+
+    def _mmvii_done(self, result):
+        if isinstance(result, mmvii.CapabilityReport):
+            self.append_log(result.summary())
+            QMessageBox.information(self, "MMVII diagnostics", result.summary())
+        else:
+            self.append_log("MMVII GCP import succeeded. Timings and logs: Studio-MMVII/jobs/")
+            self.refresh_all()
+
+    def _mmvii_failed(self, message):
+        self.append_log(f"MMVII {self.native_purpose} failed: {message}")
+        detail = "See the MMVII log."
+        if self.native_purpose == "GCP import":
+            detail += " Started jobs also have logs in Studio-MMVII/jobs/."
+        QMessageBox.critical(self, "MMVII", message + "\n" + detail)
+
+    def _mmvii_cancelled(self):
+        self.append_log(f"MMVII {self.native_purpose} cancelled; partial outputs may remain.")
+
+    def _mmvii_finished(self):
+        self.native_worker.deleteLater()
+        self.native_worker = None
+        self._update_actions()
+
+    def cancel_mmvii(self):
+        if self.native_worker is not None:
+            self.native_worker.cancel()
+
+    def closeEvent(self, event):
+        # Do not destroy a QThread or abandon its process tree while it is running.
+        if self.native_worker is not None:
+            self.cancel_mmvii()
+            self.append_log("Cancelling MMVII; close again after the job has stopped.")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ---------------- Metashape reference ----------------
     def metashape_align(self):
