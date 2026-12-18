@@ -11,7 +11,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
                                QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .. import compare as cmpmod
 from .. import gcp as gcpmod
@@ -25,15 +25,19 @@ from .. import ppk
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from .crs_widget import CRSEdit
 from .gcp_dialog import GCPImportDialog
+from .jobs_dock import JobsPane
 from .lens_view import LensView
 from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
 from .mmvii_dialog import ExecutableDialog, MMVIIWorker
 from .ortho_dialog import OrthoDialog
+from .photos_dock import PhotosPane
 from .ppk_dialog import PPKDialog
 from .products_view import ProductsView
 from .qc_view import QCView
+from .reference_dock import CameraRefRow, MarkerRefRow, ReferencePane, ScaleBarRefRow
 from .scene_view import SceneCamera, SceneView
+from .workspace_dock import WorkspacePane
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
 CLOUD_POINTS = 1_500_000  # points of a dense cloud drawn in the 3D view
@@ -130,42 +134,69 @@ class MainWindow(QMainWindow):
         self.ms_running = False
         self.native_worker: MMVIIWorker | None = None
         self.native_purpose = ""
+        self._native_job_id: int | None = None
+        self._ms_job_id: int | None = None
         self.mmvii_ori: mmvii_ori.MMVIIOrientation | None = None
+        self._merged_products: ms.ProductsResult | None = None
         self.ms_tag = "Metashape"  # what the running worker is, for its log lines and errors
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
 
-        # images dock (the book's Reference pane, cameras part)
-        self.band_filter = QComboBox()
+        # Left docks (tabified): Workspace + Reference (Metashape Pro 2.3.2 layout)
+        self.workspace_pane = WorkspacePane(self)
+        self.workspace_pane.addChunkRequested.connect(self._add_chunk)
+        self.workspace_pane.addPhotosRequested.connect(self.scan_images)
+        self.workspace_pane.addMarkerRequested.connect(self.import_gcps)
+        self.workspace_pane.imageSelected.connect(self.select_image)
+        self.workspace_pane.mmviiOriActivated.connect(self.set_mmvii_orientation)
+        self.workspace_pane.productActivated.connect(self._open_product)
+        self.workspace_dock = self._dock("Workspace", self.workspace_pane, Qt.DockWidgetArea.LeftDockWidgetArea)
+
+        self.reference_pane = ReferencePane(self)
+        self.reference_pane.importReferenceRequested.connect(self.import_gcps)
+        self.reference_pane.importPPKRequested.connect(self.import_ppk)
+        self.reference_pane.convertCRSRequested.connect(self.choose_crs)
+        self.reference_pane.optimizeRequested.connect(self.metashape_align)
+        self.reference_pane.imageSelected.connect(self._on_ref_image_selected)
+        self.reference_pane.markerRoleChanged.connect(self._on_marker_role_changed)
+        self.reference_pane.filterPhotosByMarkerRequested.connect(self._filter_photos_by_marker)
+        self.reference_dock = self._dock("Reference", self.reference_pane, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.tabifyDockWidget(self.workspace_dock, self.reference_dock)
+        self.reference_dock.raise_()
+
+        # Backward-compatible aliases onto ReferencePane widgets
+        self.band_filter = self.reference_pane.band_filter
         self.band_filter.currentIndexChanged.connect(self.refresh_views)
-        self.images_table = _table(["Image", "Band", "Lon", "Lat", "Alt (m)", "X", "Y", "Focal (mm)", "Time"])
-        self.images_table.itemSelectionChanged.connect(self._image_selected)
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Show"))
-        row.addWidget(self.band_filter, 1)
-        lay.addLayout(row)
-        lay.addWidget(self.images_table)
-        self.images_dock = self._dock("Images", w, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.images_table = self.reference_pane.images_table
+        self.gcp_table = self.reference_pane.gcp_table
+        self.images_dock = self.reference_dock
+        self.gcp_dock = self.reference_dock
 
-        # GCP dock
-        self.gcp_table = _table(["Set", "Name", "E / Lon", "N / Lat", "Z", "σ"])
-        self.gcp_dock = self._dock("Ground control points", self.gcp_table, Qt.DockWidgetArea.LeftDockWidgetArea)
+        # Bottom docks (tabified): Photos + Console (MMVII log) + Jobs
+        self.photos_pane = PhotosPane(self)
+        self.photos_pane.imageSelected.connect(self.select_image)
+        self.photos_dock = self._dock("Photos", self.photos_pane, Qt.DockWidgetArea.BottomDockWidgetArea)
 
-        # log dock
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(5000)
-        self.log_dock = self._dock("MMVII log", self.log, Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.log_dock = self._dock("Console", self.log, Qt.DockWidgetArea.BottomDockWidgetArea)
+
+        self.jobs_pane = JobsPane(self)
+        self.jobs_pane.cancelRequested.connect(self._cancel_active_job)
+        self.jobs_dock = self._dock("Jobs", self.jobs_pane, Qt.DockWidgetArea.BottomDockWidgetArea)
+
+        self.tabifyDockWidget(self.photos_dock, self.log_dock)
+        self.tabifyDockWidget(self.log_dock, self.jobs_dock)
+        self.log_dock.raise_()
 
         self._make_menus()
+        self._make_toolbar()
         self.status_label = QLabel()
         self.statusBar().addPermanentWidget(self.status_label)
         self._update_actions()
         exe = mmvii.find_mmvii()
-        self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found/invalid: choose MMVII ▸ Executable….")
+        self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found/invalid: choose Tools ▸ MMVII ▸ Executable….")
         exe = ms.find_metashape()
         self.append_log(f"Metashape: {exe}" if exe else "Metashape not found (optional): set METASHAPE_EXE.")
 
@@ -178,43 +209,119 @@ class MainWindow(QMainWindow):
         return d
 
     def _make_menus(self):
-        m = self.menuBar().addMenu("&Project")
+        # 1. File
+        m = self.menuBar().addMenu("&File")
         self.act_open = self._action(m, "&Open folder…", self.choose_folder, QKeySequence.StandardKey.Open)
         self.recent_menu = m.addMenu("Open &recent")
         self._fill_recent()
         m.addSeparator()
+        imp = m.addMenu("&Import")
+        self.act_scan = self._action(imp, "&Scan images", self.scan_images, "Ctrl+I")
+        self.act_gcp = self._action(imp, "&Ground control points…", self.import_gcps, "Ctrl+G")
+        self.act_ppk = self._action(imp, "&PPK geotags (DJI MRK + .pos)…", self.import_ppk)
+        exp = m.addMenu("&Export")
+        self.act_native_export_calib = self._action(exp, "MMVII &calibration (Metashape XML)…",
+                                                    self.export_mmvii_calibration)
+        m.addSeparator()
         self.act_crs = self._action(m, "Coordinate &system…", self.choose_crs)
         m.addSeparator()
-        self._action(m, "&Quit", self.close, QKeySequence.StandardKey.Quit)
+        self._action(m, "E&xit", self.close, QKeySequence.StandardKey.Quit)
 
-        m = self.menuBar().addMenu("&Import")
-        self.act_scan = self._action(m, "&Scan images", self.scan_images, "Ctrl+I")
-        self.act_gcp = self._action(m, "&Ground control points…", self.import_gcps, "Ctrl+G")
-        self.act_ppk = self._action(m, "&PPK geotags (DJI MRK + .pos)…", self.import_ppk)
+        # 2. Edit
+        m = self.menuBar().addMenu("&Edit")
+        self._action(m, "Clear Photo Filter", self.photos_pane.clear_filter)
 
-        m = self.menuBar().addMenu("&MMVII")
-        self.act_native_exe = self._action(m, "&Executable…", self.choose_mmvii)
-        self.act_native_probe = self._action(m, "&Diagnostics (offline)…", self.diagnose_mmvii)
-        self.act_native_cancel = self._action(m, "&Cancel job", self.cancel_mmvii)
-        m.addSeparator()
-        self.act_native_load_ori = self._action(m, "&Load orientation…", self.load_mmvii_orientation)
-        self.act_native_export_calib = self._action(m, "Export &calibration (Metashape XML)…",
-                                                    self.export_mmvii_calibration)
-
-        m = self.menuBar().addMenu("&Metashape")
-        self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
-        self.act_ms_products = self._action(m, "Build &products (dense cloud, DEM, orthomosaic)…",
-                                            self.metashape_products)
-        self.act_ms_cancel = self._action(m, "&Cancel run", self.metashape_cancel)
-        m.addSeparator()
-        self.act_ms_compare = self._action(m, "Compare with &MMVII orientation…", self.metashape_compare)
-
-        m = self.menuBar().addMenu("&Ortho")
-        self.act_ortho = self._action(m, "&Orthorectify the aligned images on a DEM…", self.orthorectify)
-
+        # 3. View
         m = self.menuBar().addMenu("&View")
-        for d in (self.images_dock, self.gcp_dock, self.log_dock):
-            m.addAction(d.toggleViewAction())
+        panes = m.addMenu("&Panes")
+        for d in (self.workspace_dock, self.reference_dock, self.photos_dock, self.log_dock, self.jobs_dock):
+            panes.addAction(d.toggleViewAction())
+
+        # 4. Workflow
+        m = self.menuBar().addMenu("&Workflow")
+        self._action(m, "Add / &Scan Folder…", self.scan_images)
+        m.addSeparator()
+        self.act_ms_align = self._action(m, "&Align Photos (Metashape reference)…", self.metashape_align)
+        self.act_ms_products = self._action(m, "Build &Products (dense cloud, DEM, orthomosaic)…",
+                                            self.metashape_products)
+        self.act_ortho = self._action(m, "Build &Orthomosaic (Studio differential)…", self.orthorectify)
+        m.addSeparator()
+        self.act_native_cancel = self._action(m, "&Cancel MMVII job", self.cancel_mmvii)
+        self.act_ms_cancel = self._action(m, "Cancel &Metashape / Ortho run", self.metashape_cancel)
+
+        # 5. Model
+        m = self.menuBar().addMenu("&Model")
+        show_menu = m.addMenu("Show/Hide &Items")
+        for name, cb in self.scene_view.boxes.items():
+            a = QAction(name, self)
+            a.setCheckable(True)
+            a.setChecked(cb.isChecked())
+            a.toggled.connect(cb.setChecked)
+            cb.toggled.connect(a.setChecked)
+            show_menu.addAction(a)
+
+        # 6. Photo
+        self.photo_menu = self.menuBar().addMenu("&Photo")
+        self.act_next_photo = self._action(self.photo_menu, "Open &Next Photo", self._step_photo_next, "PgDown")
+        self.act_prev_photo = self._action(self.photo_menu, "Open &Previous Photo", self._step_photo_prev, "PgUp")
+
+        # 7. Ortho
+        m = self.menuBar().addMenu("&Ortho")
+        self._action(m, "&Orthorectify aligned images on a DEM…", self.orthorectify)
+
+        # 8. Tools (MMVII native + Metashape reference + Calibration)
+        m = self.menuBar().addMenu("&Tools")
+        mmvii_menu = m.addMenu("&MMVII")
+        self.act_native_exe = self._action(mmvii_menu, "&Executable…", self.choose_mmvii)
+        self.act_native_probe = self._action(mmvii_menu, "&Diagnostics (offline)…", self.diagnose_mmvii)
+        mmvii_menu.addSeparator()
+        self.act_native_load_ori = self._action(mmvii_menu, "&Load orientation…", self.load_mmvii_orientation)
+        mmvii_menu.addAction(self.act_native_export_calib)
+        mmvii_menu.addSeparator()
+        mmvii_menu.addAction(self.act_native_cancel)
+
+        ms_menu = m.addMenu("&Metashape (Reference)")
+        ms_menu.addAction(self.act_ms_align)
+        ms_menu.addAction(self.act_ms_products)
+        ms_menu.addAction(self.act_ms_cancel)
+        ms_menu.addSeparator()
+        self.act_ms_compare = self._action(ms_menu, "Compare with &MMVII orientation…", self.metashape_compare)
+
+        m.addSeparator()
+        self._action(m, "Camera &Calibration (Cameras & lenses tab)", lambda: self.tabs.setCurrentWidget(self.lens_view))
+        self._action(m, "&PPK Geotags / RTKLIB…", self.import_ppk)
+        self._action(m, "ASPRS 2024 &QC tab", lambda: self.tabs.setCurrentWidget(self.qc_view))
+
+        # 9. Help
+        m = self.menuBar().addMenu("&Help")
+        self._action(m, "&About MMVII Studio…", self._about)
+
+    def _make_toolbar(self):
+        tb = QToolBar("Toolbar", self)
+        tb.setObjectName("Toolbar")
+        self.addToolBar(tb)
+        tb.addAction(self.act_open)
+        tb.addAction(self.act_scan)
+        tb.addAction(self.act_crs)
+        tb.addSeparator()
+        tb.addAction(self.act_gcp)
+        tb.addAction(self.act_native_load_ori)
+        tb.addAction(self.act_ortho)
+        tb.addSeparator()
+        for label, widget in (("Map", self.map_view), ("Model (3D)", self.scene_view),
+                              ("Ortho / Products", self.products_view),
+                              ("Lenses", self.lens_view), ("QC", self.qc_view)):
+            a = QAction(label, self)
+            a.triggered.connect(lambda _checked=False, w=widget: self.tabs.setCurrentWidget(w))
+            tb.addAction(a)
+        self.main_toolbar = tb
+
+    def _about(self):
+        QMessageBox.information(
+            self, "About MMVII Studio",
+            "MMVII Studio — desktop photogrammetry front end for IGN MMVII.\n"
+            "Licence: CeCILL-B.",
+        )
 
     def _action(self, menu, text, slot, shortcut=None):
         a = QAction(text, self)
@@ -360,6 +467,7 @@ class MainWindow(QMainWindow):
             return
         worker = MMVIIWorker(fn, parent=self, **kwargs)
         self.native_worker, self.native_purpose = worker, purpose
+        self._native_job_id = self.jobs_pane.start_job(purpose, "MMVII")
         worker.log.connect(self._mmvii_log)
         worker.succeeded.connect(self._mmvii_done)
         worker.failed.connect(self._mmvii_failed)
@@ -384,6 +492,8 @@ class MainWindow(QMainWindow):
         self.log.ensureCursorVisible()
 
     def _mmvii_done(self, result):
+        self.jobs_pane.finish_job(self._native_job_id, "Succeeded")
+        self._native_job_id = None
         if isinstance(result, mmvii.CapabilityReport):
             self.append_log(result.summary())
             QMessageBox.information(self, "MMVII diagnostics", result.summary())
@@ -392,6 +502,8 @@ class MainWindow(QMainWindow):
             self.refresh_all()
 
     def _mmvii_failed(self, message):
+        self.jobs_pane.finish_job(self._native_job_id, "Failed", message)
+        self._native_job_id = None
         self.append_log(f"MMVII {self.native_purpose} failed: {message}")
         detail = "See the MMVII log."
         if self.native_purpose == "GCP import":
@@ -399,6 +511,8 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "MMVII", message + "\n" + detail)
 
     def _mmvii_cancelled(self):
+        self.jobs_pane.finish_job(self._native_job_id, "Cancelled")
+        self._native_job_id = None
         self.append_log(f"MMVII {self.native_purpose} cancelled; partial outputs may remain.")
 
     def _mmvii_finished(self):
@@ -409,6 +523,12 @@ class MainWindow(QMainWindow):
     def cancel_mmvii(self):
         if self.native_worker is not None:
             self.native_worker.cancel()
+
+    def _cancel_active_job(self):
+        if self.native_worker is not None:
+            self.cancel_mmvii()
+        elif self.ms_running:
+            self.metashape_cancel()
 
     def closeEvent(self, event):
         # Do not destroy a QThread or abandon its process tree while it is running.
@@ -456,6 +576,7 @@ class MainWindow(QMainWindow):
     def _start_metashape(self, worker: AlignWorker, done, tag: str = "Metashape"):
         # Keep the worker referenced after it finishes: its thread may still be unwinding.
         self.ms_worker, self.ms_tag = worker, tag
+        self._ms_job_id = self.jobs_pane.start_job(tag, tag)
         worker.log.connect(self._metashape_log)
         worker.finished.connect(done)  # bound slots run in the GUI thread
         worker.failed.connect(self._metashape_failed)
@@ -477,6 +598,8 @@ class MainWindow(QMainWindow):
 
     def _products_done(self, res: ms.ProductsResult):
         self.ms_running = False
+        self.jobs_pane.finish_job(self._ms_job_id, "Succeeded", str(res.out_dir))
+        self._ms_job_id = None
         i = res.info
         self.append_log(f"Metashape {i.get('metashape_version')}: products in {i.get('total_s')} s → {res.out_dir}")
         for p in res.products:
@@ -589,6 +712,8 @@ class MainWindow(QMainWindow):
 
     def _ortho_done(self, res: ms.ProductsResult):
         self.ms_running = False
+        self.jobs_pane.finish_job(self._ms_job_id, "Succeeded", str(res.out_dir))
+        self._ms_job_id = None
         self.statusBar().clearMessage()
         self.refresh_views()
         self.tabs.setCurrentWidget(self.products_view)
@@ -611,6 +736,8 @@ class MainWindow(QMainWindow):
 
     def _metashape_done(self, res: ms.AlignResult):
         self.ms_running = False
+        self.jobs_pane.finish_job(self._ms_job_id, "Succeeded", str(res.out_dir))
+        self._ms_job_id = None
         band = res.info.get("label", "")
         i = res.info
         self.append_log(f"Metashape {i.get('metashape_version')}: aligned {i.get('aligned')} of "
@@ -628,6 +755,8 @@ class MainWindow(QMainWindow):
 
     def _metashape_failed(self, message: str, log: str):
         self.ms_running = False
+        self.jobs_pane.finish_job(self._ms_job_id, "Failed", message)
+        self._ms_job_id = None
         self.statusBar().clearMessage()
         if log:
             self.append_log(log)
@@ -702,6 +831,7 @@ class MainWindow(QMainWindow):
                 self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(self.mmvii_ori.folder)}: {e}")
         merged = orthomod.merge_products(self.ms_products, studio)
         merged = orthomod.merge_products(merged, mmvii_studio)
+        self._merged_products = merged
         self.products_view.set_result(merged, self._units())
         self.qc_view.set_context(self.project.root, merged, self._project_gcps, self._units())
         sensors = (self.ms_result.info.get("sensors") or []) if self.ms_result else []
@@ -715,7 +845,7 @@ class MainWindow(QMainWindow):
     def _fill_metashape(self):
         res = self.ms_result
         if res is None:
-            self.ms_summary.setText("No Metashape result for this band. Metashape ▸ Align photos runs one"
+            self.ms_summary.setText("No Metashape result for this band. Workflow ▸ Align Photos runs one"
                                     + (f" ({ms.MULTISPECTRAL} for {ALL_BANDS})." if self.band_filter.currentText()
                                        == ALL_BANDS else "."))
             _fill(self.ms_table, [])
@@ -783,11 +913,6 @@ class MainWindow(QMainWindow):
         xy = to_map_xy([(im.lon, im.lat) for im in gps], crs) if gps else []
         pos = {im.path: (x, y) for im, (x, y) in zip(gps, xy)}
 
-        _fill(self.images_table, [[Path(im.path).name, im.band, _fmt(im.lon, 7), _fmt(im.lat, 7),
-                                   _fmt(im.alt), _fmt(pos.get(im.path, (None,))[0]),
-                                   _fmt(pos.get(im.path, (None, None))[1]), im.focal_mm, im.datetime]
-                                  for im in imgs], keys=[im.path for im in imgs])
-
         gcp_rows, map_gcps, scene_gcps = [], [], []
         for s in p.gcp_sets():
             scrs = crs
@@ -799,10 +924,12 @@ class MainWindow(QMainWindow):
                 gxy = [(g.x, g.y) for g in s.points]
             nd = 8 if scrs.is_geographic else 3
             for g, (x, y) in zip(s.points, gxy):
-                gcp_rows.append([s.name, g.name, _fmt(g.x, nd), _fmt(g.y, nd), _fmt(g.z), _fmt(g.sigma, 4)])
+                gcp_rows.append(MarkerRefRow(
+                    set_name=s.name, name=g.name, x=g.x, y=g.y, z=g.z, sigma=g.sigma, nd=nd,
+                    is_control=self.reference_pane.marker_is_control(g.name),
+                ))
                 map_gcps.append(MapGCP(g.name, x, y))
                 scene_gcps.append((g.name, x, y, g.z))
-        _fill(self.gcp_table, gcp_rows)
         self._project_gcps = list(scene_gcps)
 
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
@@ -813,10 +940,134 @@ class MainWindow(QMainWindow):
                                geotags=[(x, y, g.quality) for g, (x, y) in zip(tags, txy)])
         self._load_metashape(band)
         self._update_scene(gps, pos, crs, scene_gcps)
+
+        # Populate unified Reference, Workspace, and Photos docks
+        ms_by_key = {}
+        if self.ms_result is not None:
+            ms_by_key = {cmpmod.image_key(c.path): c for c in self.ms_result.cameras}
+        mmvii_by_key = self.mmvii_ori.pose_by_image() if self.mmvii_ori is not None else {}
+
+        cam_ref_rows: list[CameraRefRow] = []
+        aligned_keys: set[str] = set()
+        photo_items: list[dict] = []
+        for im in imgs:
+            key = Path(im.path).name
+            m_pose = mmvii_by_key.get(key)
+            ms_cam = ms_by_key.get(key)
+            est_xyz, ypr, err_m, qual, aligned, stag = None, None, None, None, False, ""
+            if m_pose is not None:
+                est_xyz, ypr, aligned, stag = m_pose.center, m_pose.ypr, True, "MMVII"
+                aligned_keys.add(key)
+            elif ms_cam is not None and ms_cam.aligned:
+                est_xyz, ypr, err_m, qual, aligned, stag = (
+                    ms_cam.est, ms_cam.ypr, ms_cam.gps_error, ms_cam.quality, True, "Metashape"
+                )
+                aligned_keys.add(key)
+            elif ms_cam is not None:
+                qual = ms_cam.quality
+            cam_ref_rows.append(CameraRefRow(
+                path=im.path, name=key, band=im.band, lon=im.lon, lat=im.lat, alt=im.alt,
+                src_x=pos.get(im.path, (None, None))[0], src_y=pos.get(im.path, (None, None))[1],
+                focal_mm=im.focal_mm, datetime=im.datetime or "", est_xyz=est_xyz, ypr=ypr,
+                err_m=err_m, quality=qual, aligned=aligned, source_tag=stag,
+            ))
+            photo_items.append({"path": im.path, "band": im.band, "aligned": aligned,
+                                "markers": self._marker_count_for_image(im.path)})
+
+        # Attach marker projection counts from Metashape (or native markers in subclasses)
+        ms_markers = {m.label: m for m in (self.ms_result.markers if self.ms_result else [])}
+        for mr in gcp_rows:
+            cnt = self._projection_count_for_marker(mr.name)
+            if cnt:
+                mr.projections = cnt
+            elif mr.name in ms_markers:
+                mr.projections = ms_markers[mr.name].n_projections
+                mr.error_px = ms_markers[mr.name].error_px
+        self.reference_pane.set_cameras(cam_ref_rows)
+        self.reference_pane.set_markers(gcp_rows)
+        sb_rows = [
+            ScaleBarRefRow(b.label, b.distance, b.estimated,
+                           None if b.error is None else b.error * 1000.0)
+            for b in (self.ms_result.scalebars if self.ms_result else [])
+        ]
+        self.reference_pane.set_scalebars(sb_rows)
+        self.photos_pane.set_photos(p.root, photo_items)
+        self.workspace_pane.set_data(
+            p.root.name,
+            images=p.images,
+            aligned_keys=aligned_keys,
+            markers=[(m.name, self.reference_pane.marker_is_control(m.name), m.projections) for m in gcp_rows],
+            scalebars=[(s.label, s.distance) for s in sb_rows],
+            mmvii_oris=mmvii_ori.list_orientations(p.root),
+            active_mmvii_ori=self.mmvii_ori.folder if self.mmvii_ori else None,
+            products=self._merged_products.products if self._merged_products else [],
+            georeferenced=bool(gps or scene_gcps),
+        )
+
         n_gcp = len(map_gcps)
         ori_tag = f"  |  MMVII Ori: {self.mmvii_ori.name} ({len(self.mmvii_ori.poses)})" if self.mmvii_ori else ""
         self.status_label.setText(f"{p.root}  |  {crs.name}  |  {len(p.images)} images, "
                                   f"{len(p.captures)} captures  |  {n_gcp} GCPs{ori_tag}")
+
+    def _marker_count_for_image(self, image_path: str) -> int:
+        return 0
+
+    def _projection_count_for_marker(self, marker_name: str) -> int:
+        return 0
+
+    def _add_chunk(self):
+        self.workspace_pane.add_chunk()
+        self.refresh_views()
+
+    def _open_product(self, name: str):
+        idx = self.products_view.layer.findText(name)
+        if idx >= 0:
+            self.products_view.layer.setCurrentIndex(idx)
+        self.tabs.setCurrentWidget(self.products_view)
+
+    def _on_marker_role_changed(self, name: str, is_control: bool):
+        role = "Control" if is_control else "Check"
+        self.append_log(f"Marker {name} → {role} point")
+        self.refresh_views()
+
+    def _filter_photos_by_marker(self, marker_name: str):
+        """Filter the Photos dock to images that see marker_name (using MMVII or Metashape poses)."""
+        if self.project is None:
+            return
+        pt = next(((x, y, z) for n, x, y, z in self._project_gcps if n == marker_name), None)
+        if pt is None:
+            return
+        matching: set[str] = set()
+        if self.mmvii_ori is not None:
+            by_name = {Path(im.path).name: im.path for im in self.project.images}
+            xyz = np.array(pt, dtype=float)
+            for pose in self.mmvii_ori.poses:
+                cal = self.mmvii_ori.calibration_for(pose)
+                if cal is None:
+                    continue
+                u, v = mmvii_ori.project_world_points(pose, cal, xyz)
+                if np.isfinite(u) and np.isfinite(v) and 0 <= u < cal.width and 0 <= v < cal.height:
+                    matching.add(by_name.get(pose.image_key, pose.image))
+        if matching:
+            self.photos_pane.set_filter(matching, f"Marker {marker_name}")
+            self.photos_dock.raise_()
+        else:
+            self.append_log(f"Filter Photos by Marker '{marker_name}': no aligned cameras project this marker.")
+
+    def _step_photo_next(self):
+        self._step_photo(1)
+
+    def _step_photo_prev(self):
+        self._step_photo(-1)
+
+    def _step_photo(self, delta: int):
+        paths = self.photos_pane.visible_paths()
+        if not paths:
+            return
+        cur = self.reference_pane.selected_image_path()
+        idx = paths.index(cur) if cur in paths else -1
+        nxt = paths[(idx + delta) % len(paths)]
+        self.select_image(nxt)
 
     def _update_scene(self, gps, pos, crs, scene_gcps):
         note = ""
@@ -896,18 +1147,19 @@ class MainWindow(QMainWindow):
         if self.tabs.widget(idx) is self.scene_view:
             self.scene_view.ensure_plotter()
 
-    def _image_selected(self):
-        items = self.images_table.selectedItems()
-        path = None
-        if items:
-            first = self.images_table.item(items[0].row(), 0)
-            path = first.data(Qt.ItemDataRole.UserRole)
+    def _on_ref_image_selected(self, path: str):
         self.map_view.select(path)
         self.scene_view.select(path)
+        self.photos_pane.select_image(path)
+
+    def _image_selected(self):
+        path = self.reference_pane.selected_image_path()
+        self.map_view.select(path)
+        self.scene_view.select(path)
+        self.photos_pane.select_image(path)
 
     def select_image(self, path: str):
-        for r in range(self.images_table.rowCount()):
-            if self.images_table.item(r, 0).data(Qt.ItemDataRole.UserRole) == path:
-                self.images_table.selectRow(r)
-                self.images_table.scrollToItem(self.images_table.item(r, 0))
-                return
+        self.reference_pane.select_image(path)
+        self.photos_pane.select_image(path)
+        self.map_view.select(path)
+        self.scene_view.select(path)
