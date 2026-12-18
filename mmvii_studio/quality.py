@@ -155,20 +155,53 @@ def analyze_images(
     root: Path,
     rel_paths: list[str],
     progress: Callable[[int, int, str], bool] | None = None,
+    *,
+    workers: int | None = None,
 ) -> tuple[dict[str, ImageQuality], list[str]]:
-    """Score a list of project-relative image paths. Returns ({path: ImageQuality}, errors)."""
+    """Score a list of project-relative image paths. Returns ({path: ImageQuality}, errors).
+
+    Pillow image decoding and NumPy Sobel/Laplacian kernels release the GIL, so a small
+    thread pool scales cleanly across CPU cores without multiprocessing startup overhead.
+    """
+    import os
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     root = Path(root)
     results: dict[str, ImageQuality] = {}
     errors: list[str] = []
     n = len(rel_paths)
-    for i, rel in enumerate(rel_paths):
-        if progress and progress(i, n, rel) is False:
-            break
-        p = root / rel
+    if n == 0:
+        return results, errors
+
+    n_workers = workers if workers is not None else min(8, os.cpu_count() or 1)
+    if n_workers <= 1 or n <= 2:
+        for i, rel in enumerate(rel_paths):
+            if progress and progress(i, n, rel) is False:
+                break
+            try:
+                results[rel] = estimate_image_quality(root / rel, rel_path=rel)
+            except Exception as e:
+                errors.append(f"{rel}: {e}")
+        return results, errors
+
+    def _one(rel: str) -> tuple[str, ImageQuality | None, str | None]:
         try:
-            results[rel] = estimate_image_quality(p, rel_path=rel)
+            return rel, estimate_image_quality(root / rel, rel_path=rel), None
         except Exception as e:
-            errors.append(f"{rel}: {e}")
+            return rel, None, f"{rel}: {e}"
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [pool.submit(_one, rel) for rel in rel_paths]
+        for i, fut in enumerate(as_completed(futs)):
+            rel, q, err = fut.result()
+            if err is not None:
+                errors.append(err)
+            elif q is not None:
+                results[rel] = q
+            if progress and progress(i, n, rel) is False:
+                for pending in futs:
+                    pending.cancel()
+                break
     return results, errors
 
 

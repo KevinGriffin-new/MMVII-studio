@@ -365,13 +365,20 @@ After changing Studio's code, `briefcase update windows` (or `build -u`) refresh
 before packaging. The same configuration also builds a macOS `.dmg` or a Linux package with
 `briefcase package macOS` / `linux` on those systems.
 
-## Tests
+## Tests & Performance Benchmarks
 
 ```bash
-.venv/bin/python -m pytest tests
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests
+.venv/bin/python scripts/bench_studio.py --preset ci --check-budgets
+.venv/bin/python scripts/bench_studio.py --preset medium --json-out bench.json
 .venv/bin/python tests/make_demo.py /tmp/demo   # synthetic RedEdge-M flight + Boundary.csv
 STUDIO_TEST_METASHAPE=1 .venv/bin/python -m pytest tests -k real   # aligns a rendered flight in Metashape
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs both the headless pytest suite and the
+timed benchmark suite (`--preset ci --check-budgets`) on every push and pull request,
+posting the benchmark table to the Actions Job Summary and archiving `bench-report.json`.
+You can also trigger a `medium` load test manually via *Actions ▸ CI & Performance Benchmarks ▸ Run workflow*.
 
 `synth.make_textured_flight` renders nadir images of textured hills with GPS EXIF and a
 `truth.csv` of the true camera centres. Metashape aligns them, so the flight can serve as a

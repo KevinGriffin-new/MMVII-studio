@@ -581,8 +581,280 @@ def compute_tiepoint_metrics(
     tp_set: TiePointSet,
     ori: mmvii_ori.MMVIIOrientation,
 ) -> list[TiePointMetrics]:
-    """Evaluate all 4 Metashape Clean Tie Points criteria for every track in tp_set."""
-    return [triangulate_track(t, ori) for t in tp_set.tracks]
+    """Evaluate all 4 Metashape Clean Tie Points criteria for every track in tp_set.
+
+    Vectorized across all tracks in batched NumPy (``np.bincount`` + ``np.linalg.eigvalsh``
+    + ``np.linalg.solve`` + vectorized Fraser undistort/reproject) so 25k–500k tracks run
+    in fractions of a second while matching :func:`triangulate_track` numerically.
+    """
+    tracks = tp_set.tracks
+    n_tracks = len(tracks)
+    if n_tracks == 0:
+        return []
+
+    # Pre-index cameras & calibrations ONCE (never per track).
+    cam_centers: list[tuple[float, float, float]] = []
+    cam_rots: list[np.ndarray] = []
+    cam_cals: list[object] = []
+    cam_idx_by_key: dict[str, int] = {}
+    default_cal = next(iter(ori.calibrations.values())) if len(ori.calibrations) == 1 else None
+
+    for p in ori.poses:
+        cal = ori.calibrations.get(p.calib_name) or default_cal
+        if cal is None or not cal.f:
+            continue
+        cid = len(cam_centers)
+        cam_centers.append(p.center)
+        cam_rots.append(np.asarray(p.rot, dtype=np.float64))
+        cam_cals.append(cal)
+        cam_idx_by_key[p.image] = cid
+        cam_idx_by_key.setdefault(Path(p.image).name, cid)
+
+    if not cam_centers:
+        return [
+            TiePointMetrics(t.track_id, t.image_count, False, None,
+                            float("inf"), float("inf"), float("inf"), float("inf"), 0.0)
+            for t in tracks
+        ]
+
+    C_pos = np.asarray(cam_centers, dtype=np.float64)        # (C, 3)
+    C_rot = np.asarray(cam_rots, dtype=np.float64)           # (C, 3, 3)
+    C_rotT = np.transpose(C_rot, (0, 2, 1))                  # (C, 3, 3)
+
+    # Extract per-camera calibration arrays for vectorized undistort/reproject
+    c_f = np.array([float(c.f) for c in cam_cals], dtype=np.float64)
+    c_ppx = np.array([c.width * 0.5 + float(c.cx) for c in cam_cals], dtype=np.float64)
+    c_ppy = np.array([c.height * 0.5 + float(c.cy) for c in cam_cals], dtype=np.float64)
+    c_k1 = np.array([float(c.k1) for c in cam_cals], dtype=np.float64)
+    c_k2 = np.array([float(c.k2) for c in cam_cals], dtype=np.float64)
+    c_k3 = np.array([float(c.k3) for c in cam_cals], dtype=np.float64)
+    c_k4 = np.array([float(c.k4) for c in cam_cals], dtype=np.float64)
+    c_p1 = np.array([float(c.p1) for c in cam_cals], dtype=np.float64)
+    c_p2 = np.array([float(c.p2) for c in cam_cals], dtype=np.float64)
+    c_b1 = np.array([float(c.b1) for c in cam_cals], dtype=np.float64)
+    c_b2 = np.array([float(c.b2) for c in cam_cals], dtype=np.float64)
+    has_dist = bool(
+        np.any(np.abs(c_k1) > 1e-15) or np.any(np.abs(c_k2) > 1e-15)
+        or np.any(np.abs(c_k3) > 1e-15) or np.any(np.abs(c_k4) > 1e-15)
+        or np.any(np.abs(c_p1) > 1e-15) or np.any(np.abs(c_p2) > 1e-15)
+    )
+
+    # Flatten all valid observations across all tracks in one fast pass
+    obs_t_list: list[int] = []
+    obs_c_list: list[int] = []
+    obs_u_list: list[float] = []
+    obs_v_list: list[float] = []
+    track_counts = np.zeros(n_tracks, dtype=np.int32)
+    get_cam = cam_idx_by_key.get
+
+    for ti, t in enumerate(tracks):
+        cnt = 0
+        for im, u, v in t.obs:
+            cid = get_cam(im)
+            if cid is None:
+                # Try basename only on miss (avoids Path() overhead in the common case)
+                slash = im.rfind("/")
+                if slash >= 0:
+                    cid = get_cam(im[slash + 1:])
+            if cid is not None:
+                obs_t_list.append(ti)
+                obs_c_list.append(cid)
+                obs_u_list.append(u)
+                obs_v_list.append(v)
+                cnt += 1
+        track_counts[ti] = cnt
+
+    n_obs = len(obs_t_list)
+    if n_obs == 0:
+        return [
+            TiePointMetrics(t.track_id, t.image_count, False, None,
+                            float("inf"), float("inf"), float("inf"), float("inf"), 0.0)
+            for t in tracks
+        ]
+
+    obs_t = np.asarray(obs_t_list, dtype=np.int32)
+    obs_c = np.asarray(obs_c_list, dtype=np.int32)
+    obs_u = np.asarray(obs_u_list, dtype=np.float64)
+    obs_v = np.asarray(obs_v_list, dtype=np.float64)
+
+    # 1. Vectorized undistortion -> unit camera rays -> world rays d_w (N, 3)
+    f = c_f[obs_c]
+    ppx = c_ppx[obs_c]
+    ppy = c_ppy[obs_c]
+    b1 = c_b1[obs_c]
+    b2 = c_b2[obs_c]
+
+    yd = (obs_v - ppy) / f
+    xd = ((obs_u - ppx) - b2 * yd) / np.maximum(f + b1, 1e-9)
+    x = xd.copy()
+    y = yd.copy()
+    if has_dist:
+        k1, k2, k3, k4 = c_k1[obs_c], c_k2[obs_c], c_k3[obs_c], c_k4[obs_c]
+        p1, p2 = c_p1[obs_c], c_p2[obs_c]
+        for _ in range(6):
+            r2 = x * x + y * y
+            rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)))
+            tx = p1 * (r2 + 2.0 * x * x) + 2.0 * p2 * x * y
+            ty = p2 * (r2 + 2.0 * y * y) + 2.0 * p1 * x * y
+            denom = np.where(np.abs(rad) > 1e-6, rad, 1.0)
+            x = (xd - tx) / denom
+            y = (yd - ty) / denom
+
+    inv_norm = 1.0 / np.sqrt(x * x + y * y + 1.0)
+    ray_cam = np.empty((n_obs, 3), dtype=np.float64)
+    ray_cam[:, 0] = x * inv_norm
+    ray_cam[:, 1] = y * inv_norm
+    ray_cam[:, 2] = inv_norm
+
+    d_w = np.einsum("nij,nj->ni", C_rot[obs_c], ray_cam)
+    d_w /= np.linalg.norm(d_w, axis=1, keepdims=True)
+    dx, dy, dz = d_w[:, 0], d_w[:, 1], d_w[:, 2]
+
+    # 2. Vectorized ray-intersection linear system A_t X_t = b_t via np.bincount
+    #    P_i = I - d_i d_i^T;  b_i = P_i C_i = C_i - (d_i . C_i) d_i
+    C_obs = C_pos[obs_c]
+    cx_o, cy_o, cz_o = C_obs[:, 0], C_obs[:, 1], C_obs[:, 2]
+    d_dot_c = dx * cx_o + dy * cy_o + dz * cz_o
+
+    A = np.zeros((n_tracks, 3, 3), dtype=np.float64)
+    A[:, 0, 0] = np.bincount(obs_t, weights=1.0 - dx * dx, minlength=n_tracks)
+    A[:, 1, 1] = np.bincount(obs_t, weights=1.0 - dy * dy, minlength=n_tracks)
+    A[:, 2, 2] = np.bincount(obs_t, weights=1.0 - dz * dz, minlength=n_tracks)
+    a01 = np.bincount(obs_t, weights=-(dx * dy), minlength=n_tracks)
+    a02 = np.bincount(obs_t, weights=-(dx * dz), minlength=n_tracks)
+    a12 = np.bincount(obs_t, weights=-(dy * dz), minlength=n_tracks)
+    A[:, 0, 1] = A[:, 1, 0] = a01
+    A[:, 0, 2] = A[:, 2, 0] = a02
+    A[:, 1, 2] = A[:, 2, 1] = a12
+
+    b = np.empty((n_tracks, 3), dtype=np.float64)
+    b[:, 0] = np.bincount(obs_t, weights=cx_o - d_dot_c * dx, minlength=n_tracks)
+    b[:, 1] = np.bincount(obs_t, weights=cy_o - d_dot_c * dy, minlength=n_tracks)
+    b[:, 2] = np.bincount(obs_t, weights=cz_o - d_dot_c * dz, minlength=n_tracks)
+
+    # 3. Batched eigvalsh & linear solve for all solvable tracks at once
+    solvable = track_counts >= 2
+    eigvals = np.zeros((n_tracks, 3), dtype=np.float64)
+    if np.any(solvable):
+        eigvals[solvable] = np.linalg.eigvalsh(A[solvable])
+    well_cond = solvable & (eigvals[:, 0] > 1e-10)
+
+    recon_unc = np.full(n_tracks, float("inf"), dtype=np.float64)
+    if np.any(solvable):
+        e_min = np.maximum(eigvals[solvable, 0], 1e-12)
+        e_max = np.maximum(eigvals[solvable, 2], 1e-12)
+        recon_unc[solvable] = np.sqrt(e_max / e_min)
+
+    X = np.full((n_tracks, 3), np.nan, dtype=np.float64)
+    if np.any(well_cond):
+        X[well_cond] = np.linalg.solve(A[well_cond], b[well_cond, :, None])[..., 0]
+
+    # 4. Vectorized reprojection error & cheirality across all observations
+    valid_obs_mask = well_cond[obs_t]
+    all_front = well_cond.copy()
+    rms_err = np.full(n_tracks, float("inf"), dtype=np.float64)
+    max_err = np.full(n_tracks, float("inf"), dtype=np.float64)
+
+    if np.any(valid_obs_mask):
+        vt = obs_t[valid_obs_mask]
+        vc = obs_c[valid_obs_mask]
+        diff = X[vt] - C_pos[vc]
+        xc = np.einsum("nij,nj->ni", C_rotT[vc], diff)
+        z = xc[:, 2]
+        front_obs = z > 0.0
+        # Any observation behind its camera fails cheirality for that track
+        if not np.all(front_obs):
+            all_front[vt[~front_obs]] = False
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xp = np.where(front_obs, xc[:, 0] / z, np.nan)
+            yp = np.where(front_obs, xc[:, 1] / z, np.nan)
+        r2p = xp * xp + yp * yp
+        radp = 1.0 + r2p * (c_k1[vc] + r2p * (c_k2[vc] + r2p * (c_k3[vc] + r2p * c_k4[vc])))
+        xdp = xp * radp + c_p1[vc] * (3.0 * xp * xp + yp * yp) + 2.0 * c_p2[vc] * xp * yp
+        ydp = yp * radp + 2.0 * c_p1[vc] * xp * yp + c_p2[vc] * (xp * xp + 3.0 * yp * yp)
+        up = c_ppx[vc] + xdp * c_f[vc] + xdp * c_b1[vc] + ydp * c_b2[vc]
+        vp = c_ppy[vc] + ydp * c_f[vc]
+
+        err2 = (up - obs_u[valid_obs_mask]) ** 2 + (vp - obs_v[valid_obs_mask]) ** 2
+        err = np.sqrt(np.where(np.isfinite(err2), err2, 0.0))
+        sum_err2 = np.bincount(vt, weights=np.where(np.isfinite(err2), err2, 0.0), minlength=n_tracks)
+        max_e_arr = np.zeros(n_tracks, dtype=np.float64)
+        np.maximum.at(max_e_arr, vt, err)
+
+        ok_f = all_front & (track_counts >= 2)
+        rms_err[ok_f] = np.sqrt(sum_err2[ok_f] / track_counts[ok_f])
+        max_err[ok_f] = max_e_arr[ok_f]
+
+    # 5. Vectorized max ray convergence angle per track (grouped by track length)
+    #    Because obs_t is already grouped monotonically by track index 0..n_tracks-1,
+    #    track offsets are just cumsum(track_counts)!
+    min_dot = np.ones(n_tracks, dtype=np.float64)
+    offsets = np.empty(n_tracks, dtype=np.int64)
+    offsets[0] = 0
+    if n_tracks > 1:
+        np.cumsum(track_counts[:-1], out=offsets[1:])
+
+    # Fast vectorized paths for lengths 2, 3, 4 (95%+ of photogrammetry tie points)
+    for k_len in (2, 3, 4):
+        idx_k = np.flatnonzero(well_cond & (track_counts == k_len))
+        if idx_k.size == 0:
+            continue
+        offs = offsets[idx_k]
+        md = np.ones(idx_k.size, dtype=np.float64)
+        for i in range(k_len):
+            di = d_w[offs + i]
+            for j in range(i + 1, k_len):
+                dj = d_w[offs + j]
+                dots = np.einsum("ij,ij->i", di, dj)
+                np.minimum(md, dots, out=md)
+        min_dot[idx_k] = md
+
+    # Exact fallback for tracks with 5+ views
+    long_idx = np.flatnonzero(well_cond & (track_counts >= 5))
+    for ti in long_idx:
+        s = int(offsets[ti])
+        e = s + int(track_counts[ti])
+        D = d_w[s:e]
+        G = D @ D.T
+        np.fill_diagonal(G, 1.0)
+        min_dot[ti] = float(G.min())
+
+    max_ang_rad = np.arccos(np.clip(min_dot, -1.0, 1.0))
+    max_ang_deg = np.degrees(max_ang_rad)
+    sin_a = np.sin(max_ang_rad)
+    proj_acc = np.where(well_cond & (sin_a > 1e-6), 1.0 / np.where(sin_a > 1e-6, sin_a, 1.0), float("inf"))
+
+    # Build lightweight result list
+    out: list[TiePointMetrics] = []
+    for ti, t in enumerate(tracks):
+        cnt = int(track_counts[ti])
+        if cnt < 2 or not well_cond[ti]:
+            out.append(TiePointMetrics(
+                track_id=t.track_id,
+                image_count=cnt if cnt >= 2 else t.image_count,
+                triangulated=False,
+                xyz=None,
+                reprojection_error_px=float("inf"),
+                max_reprojection_error_px=float("inf"),
+                reconstruction_uncertainty=float(recon_unc[ti]) if cnt >= 2 else float("inf"),
+                projection_accuracy=float("inf"),
+                max_ray_angle_deg=0.0,
+            ))
+        else:
+            tri_ok = bool(all_front[ti])
+            out.append(TiePointMetrics(
+                track_id=t.track_id,
+                image_count=cnt,
+                triangulated=tri_ok,
+                xyz=(float(X[ti, 0]), float(X[ti, 1]), float(X[ti, 2])) if tri_ok else None,
+                reprojection_error_px=float(rms_err[ti]),
+                max_reprojection_error_px=float(max_err[ti]),
+                reconstruction_uncertainty=float(recon_unc[ti]),
+                projection_accuracy=float(proj_acc[ti]),
+                max_ray_angle_deg=float(max_ang_deg[ti]),
+            ))
+    return out
 
 
 def filter_tiepoints(
