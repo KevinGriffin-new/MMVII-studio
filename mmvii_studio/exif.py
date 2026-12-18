@@ -57,6 +57,8 @@ class ImageInfo:
     is_raw: bool = False  # a camera raw file (undemosaiced sensor data)
     bit_depth: int | None = None  # sensor bit depth for raw files
     cfa_pattern: str = ""  # colour filter array, e.g. "RGGB", for raw files
+    quality: float | None = None  # estimated sharpness score (Metashape-style 0..1+)
+    enabled: bool = True  # whether the photo is active for alignment/reconstruction
 
     @property
     def has_gps(self) -> bool:
