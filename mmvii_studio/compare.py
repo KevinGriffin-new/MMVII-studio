@@ -14,6 +14,8 @@ from pathlib import Path, PurePath
 
 import numpy as np
 
+from . import mmvii_ori
+
 Point = tuple[float, float, float]
 
 
@@ -35,10 +37,7 @@ def read_mmvii_ori(folder: Path) -> dict[str, Point]:
 
 
 def list_mmvii_oris(root: Path) -> list[Path]:
-    base = Path(root) / "MMVII-PhgrProj" / "Ori"
-    if not base.is_dir():
-        return []
-    return [d for d in sorted(base.iterdir()) if d.is_dir() and any(d.glob("Ori-PerspCentral-*.xml"))]
+    return mmvii_ori.list_orientations(root)
 
 
 @dataclass

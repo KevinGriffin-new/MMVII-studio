@@ -19,6 +19,7 @@ from .. import geodata
 from .. import lens as lensmod
 from .. import metashape as ms
 from .. import mmvii
+from .. import mmvii_ori
 from .. import ortho as orthomod
 from .. import ppk
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
@@ -129,6 +130,7 @@ class MainWindow(QMainWindow):
         self.ms_running = False
         self.native_worker: MMVIIWorker | None = None
         self.native_purpose = ""
+        self.mmvii_ori: mmvii_ori.MMVIIOrientation | None = None
         self.ms_tag = "Metashape"  # what the running worker is, for its log lines and errors
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
@@ -194,6 +196,10 @@ class MainWindow(QMainWindow):
         self.act_native_exe = self._action(m, "&Executable…", self.choose_mmvii)
         self.act_native_probe = self._action(m, "&Diagnostics (offline)…", self.diagnose_mmvii)
         self.act_native_cancel = self._action(m, "&Cancel job", self.cancel_mmvii)
+        m.addSeparator()
+        self.act_native_load_ori = self._action(m, "&Load orientation…", self.load_mmvii_orientation)
+        self.act_native_export_calib = self._action(m, "Export &calibration (Metashape XML)…",
+                                                    self.export_mmvii_calibration)
 
         m = self.menuBar().addMenu("&Metashape")
         self.act_ms_align = self._action(m, "&Align photos (reference)…", self.metashape_align)
@@ -227,13 +233,16 @@ class MainWindow(QMainWindow):
     def _update_actions(self):
         has = self.project is not None
         native = self.native_worker is not None
-        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk):
+        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori):
             a.setEnabled(has and not native)
         self.act_open.setEnabled(not native)
         self.recent_menu.setEnabled(not native and not self.recent_menu.isEmpty())
         self.act_native_exe.setEnabled(not native)
         self.act_native_probe.setEnabled(not native)
         self.act_native_cancel.setEnabled(native)
+        self.act_native_export_calib.setEnabled(
+            self.mmvii_ori is not None and bool(self.mmvii_ori.calibrations) and not native
+        )
         running = self.ms_running or native
         self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
         self.act_ms_cancel.setEnabled(self.ms_running)
@@ -242,7 +251,9 @@ class MainWindow(QMainWindow):
                                         and (self.ms_result.out_dir / "project.psx").is_file())
         georef = self.ms_result is not None and self.ms_result.info.get("georeferenced", True) \
             and not self.ms_result.info.get("local_frame")
-        self.act_ortho.setEnabled(georef and not running)
+        has_mmvii_ortho = (self.mmvii_ori is not None and bool(self.mmvii_ori.poses)
+                           and bool(self.mmvii_ori.calibrations))
+        self.act_ortho.setEnabled((georef or has_mmvii_ortho) and not running)
 
     def append_log(self, text: str):
         self.log.appendPlainText(text.rstrip())
@@ -259,6 +270,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open project", f"{root} is not a folder.")
             return
         self.project = Project.open(root)
+        self.mmvii_ori = None
         recent = [str(root)] + [p for p in self.settings.value("recent", [], type=list) if p != str(root)]
         self.settings.setValue("recent", recent[:10])
         self._fill_recent()
@@ -476,22 +488,104 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.products_view)
         self._update_actions()
 
+    def load_mmvii_orientation(self, folder: Path | None = None):
+        if self.project is None:
+            return
+        if folder is None:
+            oris = mmvii_ori.list_orientations(self.project.root)
+            if oris:
+                names = [o.name for o in oris] + ["Other folder…"]
+                name, ok = QInputDialog.getItem(self, "Load MMVII orientation", "MMVII orientation", names, 0, False)
+                if not ok:
+                    return
+                folder = next((o for o in oris if o.name == name), None)
+            if folder is None:
+                d = QFileDialog.getExistingDirectory(self, "MMVII orientation folder (Ori-PerspCentral-*.xml)",
+                                                     str(self.project.root))
+                if not d:
+                    return
+                folder = Path(d)
+        self.set_mmvii_orientation(Path(folder))
+
+    def set_mmvii_orientation(self, folder: Path | None):
+        if folder is None:
+            self.mmvii_ori = None
+            self.refresh_views()
+            return
+        try:
+            ori = mmvii_ori.read_orientation(Path(folder))
+        except (OSError, ValueError, KeyError) as e:
+            self.append_log(f"Cannot read MMVII orientation in {folder}: {e}")
+            QMessageBox.warning(self, "MMVII orientation", f"Cannot read {folder}:\n{e}")
+            return
+        if not ori.poses:
+            QMessageBox.warning(self, "MMVII orientation", f"No Ori-PerspCentral-*.xml in {folder}.")
+            return
+        self.mmvii_ori = ori
+        self.append_log(f"Loaded MMVII orientation {ori.name}: {len(ori.poses)} poses, "
+                        f"{len(ori.calibrations)} calibration(s) ({ori.folder})")
+        self.refresh_views()
+
+    def export_mmvii_calibration(self):
+        if self.mmvii_ori is None or not self.mmvii_ori.calibrations:
+            return
+        names = sorted(self.mmvii_ori.calibrations)
+        name = names[0]
+        if len(names) > 1:
+            name, ok = QInputDialog.getItem(self, "Export MMVII calibration", "Calibration", names, 0, False)
+            if not ok:
+                return
+        default = str(self.project.root / f"{name}.xml") if self.project else f"{name}.xml"
+        dest, _ = QFileDialog.getSaveFileName(self, "Export Metashape calibration XML", default, "XML (*.xml)")
+        if not dest:
+            return
+        lensmod.write_metashape_calibration(Path(dest), self.mmvii_ori.calibrations[name])
+        self.append_log(f"Exported MMVII calibration '{name}' → {dest}")
+
     def orthorectify(self):
-        res = self.ms_result
-        label = res.info.get("label") or res.out_dir.name
+        use_ms = (self.ms_result is not None and self.ms_result.info.get("georeferenced", True)
+                  and not self.ms_result.info.get("local_frame"))
+        use_mmvii = (self.mmvii_ori is not None and bool(self.mmvii_ori.poses)
+                     and bool(self.mmvii_ori.calibrations))
+        if use_ms and use_mmvii:
+            choice, ok = QInputDialog.getItem(
+                self, "Orthorectify source", "Alignment to orthorectify",
+                [f"MMVII ({self.mmvii_ori.name})", f"Metashape ({self.ms_result.info.get('label') or self.ms_result.out_dir.name})"],
+                0, False,
+            )
+            if not ok:
+                return
+            use_ms = choice.startswith("Metashape")
         dems = []
         if self.ms_products is not None:
             for p in self.ms_products.products:
                 path = p.path(self.ms_products.out_dir, "tif") or p.path(self.ms_products.out_dir, "preview")
                 if p.kind == "dem" and path and path.is_file():
                     dems.append((f"Metashape {p.name}", path))
-        dlg = OrthoDialog(label, dems, self._units(), self.project.root, self)
-        if not dlg.exec():
-            return
-        s = dlg.settings()
-        self.append_log(f"Ortho: orthorectifying the {label} images on {s.dem_label}…")
-        self._start_metashape(AlignWorker(orthomod.orthorectify, align_dir=res.out_dir, root=self.project.root,
-                                          crs=self.project.effective_crs(), settings=s), self._ortho_done, "Ortho")
+        if use_ms:
+            res = self.ms_result
+            label = res.info.get("label") or res.out_dir.name
+            dlg = OrthoDialog(label, dems, self._units(), self.project.root, self)
+            if not dlg.exec():
+                return
+            s = dlg.settings()
+            self.append_log(f"Ortho: orthorectifying the {label} images on {s.dem_label}…")
+            self._start_metashape(AlignWorker(orthomod.orthorectify, align_dir=res.out_dir, root=self.project.root,
+                                              crs=self.project.effective_crs(), settings=s), self._ortho_done, "Ortho")
+        elif use_mmvii:
+            ori = self.mmvii_ori
+            label = f"MMVII {ori.name}"
+            dlg = OrthoDialog(label, dems, self._units(), self.project.root, self)
+            if not dlg.exec():
+                return
+            s = dlg.settings()
+            self.append_log(f"Ortho: orthorectifying {label} images on {s.dem_label}…")
+            imgs = [im.path for im in self.project.images] if self.project else []
+            self._start_metashape(
+                AlignWorker(orthomod.orthorectify_mmvii, ori_dir=ori.folder, root=self.project.root,
+                            crs=self.project.effective_crs(), settings=s, image_paths=imgs),
+                self._ortho_done, "Ortho",
+            )
 
     def _ortho_done(self, res: ms.ProductsResult):
         self.ms_running = False
@@ -584,16 +678,35 @@ class MainWindow(QMainWindow):
                 self.ms_products = ms.read_products(ms.products_dir(out))
             except (OSError, ValueError, KeyError) as e:
                 self.append_log(f"Cannot read Metashape products in {ms.products_dir(out)}: {e}")
+        # Auto-discover an MMVII orientation when none is loaded yet for this project
+        if self.mmvii_ori is not None and not self.mmvii_ori.folder.is_dir():
+            self.mmvii_ori = None
+        if self.mmvii_ori is None and self.project is not None:
+            oris = mmvii_ori.list_orientations(self.project.root)
+            if oris:
+                try:
+                    self.mmvii_ori = mmvii_ori.read_orientation(oris[0])
+                except (OSError, ValueError, KeyError) as e:
+                    self.append_log(f"Cannot read MMVII orientation in {oris[0]}: {e}")
         studio = None
         if self.ms_result is not None:
             try:
                 studio = orthomod.read_studio(out)
             except (OSError, ValueError, KeyError) as e:
                 self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(out)}: {e}")
+        mmvii_studio = None
+        if self.mmvii_ori is not None:
+            try:
+                mmvii_studio = orthomod.read_studio(self.mmvii_ori.folder)
+            except (OSError, ValueError, KeyError) as e:
+                self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(self.mmvii_ori.folder)}: {e}")
         merged = orthomod.merge_products(self.ms_products, studio)
+        merged = orthomod.merge_products(merged, mmvii_studio)
         self.products_view.set_result(merged, self._units())
         self.qc_view.set_context(self.project.root, merged, self._project_gcps, self._units())
         sensors = (self.ms_result.info.get("sensors") or []) if self.ms_result else []
+        self.lens_view.set_mmvii(self.mmvii_ori.name if self.mmvii_ori else "",
+                                 self.mmvii_ori.calibrations if self.mmvii_ori else {})
         self.lens_view.set_metashape(band if self.ms_result else "",
                                      lensmod.calibration_files(out, sensors) if self.ms_result else [])
         self._fill_metashape()
@@ -701,8 +814,9 @@ class MainWindow(QMainWindow):
         self._load_metashape(band)
         self._update_scene(gps, pos, crs, scene_gcps)
         n_gcp = len(map_gcps)
+        ori_tag = f"  |  MMVII Ori: {self.mmvii_ori.name} ({len(self.mmvii_ori.poses)})" if self.mmvii_ori else ""
         self.status_label.setText(f"{p.root}  |  {crs.name}  |  {len(p.images)} images, "
-                                  f"{len(p.captures)} captures  |  {n_gcp} GCPs")
+                                  f"{len(p.captures)} captures  |  {n_gcp} GCPs{ori_tag}")
 
     def _update_scene(self, gps, pos, crs, scene_gcps):
         note = ""
@@ -741,12 +855,24 @@ class MainWindow(QMainWindow):
                 note += (" " if note else "") + (f"Metashape result is in {res.info.get('crs_name')}, not "
                                                  f"{crs.name}: aligned cameras and targets not shown.")
                 aligned, targets = [], []
+        # MMVII aligned cameras
+        mmvii_aligned, mmvii_size = [], None
+        if self.mmvii_ori is not None and self.mmvii_ori.poses:
+            by_name = {Path(im.path).name: im.path for im in (self.project.images if self.project else [])}
+            mmvii_aligned = [
+                SceneCamera(by_name.get(pose.image_key, pose.image), pose.center, pose.rot)
+                for pose in self.mmvii_ori.poses
+            ]
+            first_cal = self.mmvii_ori.calibration_for(self.mmvii_ori.poses[0])
+            if first_cal is not None:
+                mmvii_size = (first_cal.width, first_cal.height, first_cal.f)
+            note += (" " if note else "") + f"MMVII orientation '{self.mmvii_ori.name}': {len(mmvii_aligned)} poses."
         cloud = None
-        if self.ms_products is not None and (aligned or res.info.get("local_frame")):
+        if self.ms_products is not None and (aligned or (res and res.info.get("local_frame"))):
             cloud, cloud_note = self._load_cloud(self.ms_products)
             note += (" " if note and cloud_note else "") + cloud_note
         self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets,
-                                 cloud=cloud)
+                                 cloud=cloud, mmvii_aligned=mmvii_aligned, mmvii_size=mmvii_size)
 
     def _load_cloud(self, prods: ms.ProductsResult):
         """(xyz, rgb) of a subsample of the dense cloud, and a note on its colours."""

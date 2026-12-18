@@ -14,9 +14,12 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QVBoxLayout, QWidg
 from .map_view import BAND_COLORS
 from ..bands import band_sort_key
 
-ALIGNED_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR = "#2a6fdb", "#ffb000", "#d62728", "#e8a400"
+ALIGNED_COLOR, MMVII_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR = (
+    "#2a6fdb", "#169b75", "#ffb000", "#d62728", "#e8a400"
+)
 # Layer name -> shown by default
-LAYERS = {"GPS positions": True, "Aligned cameras": True, "Coded targets": True, "GCPs": True, "Dense cloud": True}
+LAYERS = {"GPS positions": True, "Aligned cameras": True, "MMVII cameras": True,
+          "Coded targets": True, "GCPs": True, "Dense cloud": True}
 
 
 @dataclass
@@ -88,8 +91,10 @@ class SceneView(QWidget):
         self.note.setWordWrap(True)
         self._lay.addWidget(self.note)
         self._cams: dict[str, SceneCamera] = {}
+        self._mmvii_cams: dict[str, SceneCamera] = {}
         self._gps: dict[str, tuple] = {}
         self._size = None
+        self._mmvii_size = None
         self._depth = 1.0
         self._origin = np.zeros(3)
 
@@ -107,17 +112,20 @@ class SceneView(QWidget):
             self.set_data(*self._pending[0], **self._pending[1])
 
     def set_data(self, cams, gcps, note: str = "", aligned: list[SceneCamera] | None = None,
-                 image_size: tuple[float, float, float] | None = None, targets=None, cloud=None):
+                 image_size: tuple[float, float, float] | None = None, targets=None, cloud=None,
+                 mmvii_aligned: list[SceneCamera] | None = None,
+                 mmvii_size: tuple[float, float, float] | None = None):
         """cams: (band, x, y, z, path) GPS positions; gcps / targets: (name, x, y, z);
-        aligned: Metashape's cameras; image_size: (width, height, focal) in pixels for frusta;
-        cloud: (xyz n x 3, rgb n x 3 in 0..1) dense points."""
-        aligned, targets = aligned or [], targets or []
+        aligned: Metashape's cameras; mmvii_aligned: MMVII cameras; image_size: (width, height, focal)
+        in pixels for frusta; cloud: (xyz n x 3, rgb n x 3 in 0..1) dense points."""
+        aligned, mmvii_aligned, targets = aligned or [], mmvii_aligned or [], targets or []
         self.note.setText(note)
         self._pending = ((cams, gcps, note), {"aligned": aligned, "image_size": image_size, "targets": targets,
-                                              "cloud": cloud})
+                                              "cloud": cloud, "mmvii_aligned": mmvii_aligned,
+                                              "mmvii_size": mmvii_size})
         for name in LAYERS:  # disable boxes for empty layers
             n = {"GPS positions": len(cams), "Aligned cameras": len(aligned),
-                 "Coded targets": len(targets), "GCPs": len(gcps),
+                 "MMVII cameras": len(mmvii_aligned), "Coded targets": len(targets), "GCPs": len(gcps),
                  "Dense cloud": 0 if cloud is None else len(cloud[0])}[name]
             self.boxes[name].setEnabled(n > 0)
             self.boxes[name].setText(f"{name} ({n})" if n else name)
@@ -127,13 +135,16 @@ class SceneView(QWidget):
         p.clear()
         self._actors = {name: [] for name in LAYERS}
         self._highlight = None
-        allxyz = [c[1:4] for c in cams] + [g[1:] for g in gcps] + [a.xyz for a in aligned] + [t[1:] for t in targets]
+        allxyz = ([c[1:4] for c in cams] + [g[1:] for g in gcps] + [a.xyz for a in aligned]
+                  + [a.xyz for a in mmvii_aligned] + [t[1:] for t in targets])
         self._origin = (np.array(allxyz, dtype=float).mean(axis=0) if allxyz else
                         cloud[0].mean(axis=0) if cloud is not None and len(cloud[0]) else np.zeros(3))
         o = self._origin
         self._gps = {c[4]: c for c in cams}
         self._cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in aligned}
+        self._mmvii_cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in mmvii_aligned}
         self._size = image_size
+        self._mmvii_size = mmvii_size or image_size
 
         for band in sorted({c[0] for c in cams}, key=band_sort_key):
             xyz = np.array([c[1:4] for c in cams if c[0] == band], dtype=float) - o
@@ -147,6 +158,16 @@ class SceneView(QWidget):
             mesh = frusta(list(self._cams.values()), image_size, self._depth) if image_size else None
             if mesh is not None:
                 self._add("Aligned cameras", p.add_mesh(mesh, color=ALIGNED_COLOR, line_width=1.5))
+        if mmvii_aligned:
+            centres = np.array([c.xyz for c in self._mmvii_cams.values()], dtype=float)
+            depth = frustum_depth(centres)
+            if not aligned:
+                self._depth = depth
+            self._add("MMVII cameras", p.add_points(centres, color=MMVII_COLOR, point_size=5,
+                                                     render_points_as_spheres=True, label="MMVII cameras"))
+            mesh = frusta(list(self._mmvii_cams.values()), self._mmvii_size, depth) if self._mmvii_size else None
+            if mesh is not None:
+                self._add("MMVII cameras", p.add_mesh(mesh, color=MMVII_COLOR, line_width=1.5))
         if cloud is not None and len(cloud[0]):
             self._add("Dense cloud", p.add_points(cloud[0] - o, scalars=(np.asarray(cloud[1]) * 255).astype(np.uint8),
                                                    rgb=True, point_size=2, render_points_as_spheres=False))
@@ -172,13 +193,13 @@ class SceneView(QWidget):
     def _toggle(self, name: str, on: bool, render: bool = True):
         for a in self._actors.get(name, []):
             a.SetVisibility(on)
-        if name == "Aligned cameras":
+        if name in ("Aligned cameras", "MMVII cameras"):
             self.select(self._selected, render=False)
         if render and self.plotter is not None:
             self.plotter.render()
 
     def select(self, path: str | None, render: bool = True):
-        """Highlight one image: its frustum (or aligned centre), else its GPS position."""
+        """Highlight one image: its frustum (Metashape or MMVII), else its GPS position."""
         self._selected = path
         p = self.plotter
         if p is None:
@@ -187,12 +208,21 @@ class SceneView(QWidget):
             p.remove_actor(self._highlight, render=False)
             self._highlight = None
         cam = self._cams.get(path)
+        mcam = self._mmvii_cams.get(path)
         if cam is not None and self.boxes["Aligned cameras"].isChecked():
             mesh = frusta([cam], self._size, self._depth * 1.3) if self._size and cam.rot is not None else None
             if mesh is not None:
                 self._highlight = p.add_mesh(mesh, color=SELECTED_COLOR, line_width=4, reset_camera=False)
             else:
                 self._highlight = p.add_points(np.array([cam.xyz]), color=SELECTED_COLOR, point_size=14,
+                                               render_points_as_spheres=True, reset_camera=False)
+        elif mcam is not None and self.boxes["MMVII cameras"].isChecked():
+            mesh = (frusta([mcam], self._mmvii_size, self._depth * 1.3)
+                    if self._mmvii_size and mcam.rot is not None else None)
+            if mesh is not None:
+                self._highlight = p.add_mesh(mesh, color=SELECTED_COLOR, line_width=4, reset_camera=False)
+            else:
+                self._highlight = p.add_points(np.array([mcam.xyz]), color=SELECTED_COLOR, point_size=14,
                                                render_points_as_spheres=True, reset_camera=False)
         elif path in self._gps and self.boxes["GPS positions"].isChecked():
             xyz = np.array([self._gps[path][1:4]], dtype=float) - self._origin

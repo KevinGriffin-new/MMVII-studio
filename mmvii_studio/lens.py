@@ -173,6 +173,27 @@ def read_metashape_calibration(path: Path) -> Calibration:
                        **{k: num(k) for k in PARAMS[1:]})
 
 
+def write_metashape_calibration(path: Path, cal: Calibration) -> Path:
+    """Write a Metashape frame calibration XML (``Tools ▸ Camera Calibration ▸ Import``)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<calibration>",
+        "  <projection>frame</projection>",
+        f"  <width>{int(cal.width)}</width>",
+        f"  <height>{int(cal.height)}</height>",
+        f"  <f>{cal.f:.15g}</f>",
+    ]
+    for name in PARAMS[1:]:
+        val = getattr(cal, name)
+        if val != 0.0:
+            lines.append(f"  <{name}>{val:.15g}</{name}>")
+    lines.append("</calibration>\n")
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def calibration_files(out_dir: Path, sensors: list[dict]) -> list[tuple[dict, Path]]:
     """(sensor info from result.json, calibration-N.xml) for each sensor that has one."""
     return [(s, Path(out_dir) / f"calibration-{i}.xml") for i, s in enumerate(sensors)
@@ -188,7 +209,17 @@ def match_sensor(sensors: list[tuple[dict, Path]], band: str, width: int, height
     return same_size[0][1] if len(same_size) == 1 else None
 
 
+def match_mmvii_calibration(calibs: dict[str, Calibration], band: str, width: int, height: int) -> Calibration | None:
+    """Pick the MMVII calibration matching (band, width, height), falling back to a unique size match."""
+    same = [(name, c) for name, c in calibs.items() if (c.width, c.height) == (width, height)]
+    for name, c in same:
+        if band and band.lower() in name.lower():
+            return c
+    return same[0][1] if len(same) == 1 else (same[0][1] if same else None)
+
+
 def param_rows(cals: list[Calibration]) -> list[list]:
     """Table rows: parameter, then its value in each calibration."""
     return [[name] + [getattr(c, name) for c in cals] for name in PARAMS]
+
 
