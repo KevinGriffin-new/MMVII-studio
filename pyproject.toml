@@ -23,6 +23,9 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+# Camera raw support (LibRaw). Optional: without it Studio still reads raw EXIF, but
+# cannot split a Bayer mosaic into per-channel band images.
+raw = ["rawpy>=0.19"]
 
 [project.scripts]
 mmvii-studio = "mmvii_studio.__main__:main"
