@@ -170,41 +170,158 @@ adjustment with different control/check splits (cross-validation).
 
 ## Run
 
-Needs a built MMVII (https://github.com/micmac-V2/MMVII). From this folder (the repo root
-of MMVII-studio, or `studio/` inside an MMVII checkout):
+### Quick start (photogrammetry users)
+
+From this folder, launch Studio with one command — first run creates `.venv` automatically:
+
+- **macOS / Linux:**
+  ```bash
+  ./start.sh [project-folder]
+  ```
+- **Windows:** double-click `start.bat` or run:
+  ```bat
+  start.bat [project-folder]
+  ```
+
+To check whether MMVII, RTKLIB, Metashape, and PROJ are detected without opening the GUI:
+```bash
+./start.sh --doctor
+```
+
+### Automatic MMVII discovery & bundling
+
+Studio looks for `MMVII` in this order:
+1. Explicit job path or `--mmvii <path>`
+2. `$MMVII_BIN`
+3. Saved preference (**Tools ▸ MMVII ▸ Executable…**, stored in `QSettings("MMVII", "Studio")`)
+4. **Bundled MMVII** inside `mmvii_studio/vendor/mmvii/bin/`
+5. `PATH`
+6. Repository-relative `../bin/MMVII`
+7. Common local build/install folders (`../MMVII/bin`, `~/code/MMVII/bin`, `~/MMVII/bin`, `/opt/homebrew/bin`, `/Applications/MMVII`, `C:\Program Files\MMVII\bin`, etc.)
+
+Invalid explicit/`MMVII_BIN`/saved paths still fail closed instead of silently falling back.
+To copy a local MMVII build (binary, shared libraries, `MMVII-RessourceDir/`, and
+`MMVII-LocalParameters/`) directly into Studio so it works offline and ships inside installers:
 
 ```bash
-uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
+python scripts/bundle_mmvii.py --auto              # finds ~/code/MMVII or PATH
+# or point to a specific build:
+python scripts/bundle_mmvii.py /path/to/MMVII
+# or via the GUI: Tools -> MMVII -> Executable... -> "Copy MMVII into Studio bundle..."
+```
+
+### Developer setup
+
+```bash
+uv venv .venv && uv pip install --python .venv/bin/python -e '.[test,raw]'
 .venv/bin/python -m mmvii_studio [project-folder]
 ```
 
-Choose a local executable with **MMVII ▸ Executable…**; the selection is saved in
-Studio's existing per-user `QSettings("MMVII", "Studio")` store. Discovery order is an
-explicit backend job path, `$MMVII_BIN`, the saved preference, `PATH`, then `../bin/MMVII`
-(when `studio/` sits inside an MMVII checkout). Clearing the preference restores automatic
-discovery. Invalid configured paths stop the job instead of selecting another installation.
-`MMVII_BIN` still overrides the preference; no machine-specific path is hardcoded.
+The `raw` extra pulls in LibRaw (through `rawpy`) and is needed only to split camera raw
+files into per-channel colour bands; everything else (including reading raw EXIF and
+Blackmagic RAW IMU tracks) works without it.
 
-**MMVII ▸ Diagnostics (offline)…** reads the binary's command inventory without running
-photogrammetry or requesting a licence (`--version` is not used). A listed command does
-**not** imply that Studio has an integrated alignment/depth workflow. Unknown inventory
-formats remain unknown.
-
-The existing **Import ▸ Ground control points…** now runs in a background Qt worker,
-streams its log, supports **MMVII ▸ Cancel job**, and records a separate local job log and
-manifest under `Studio-MMVII/jobs/`. Success requires fresh, parseable output with the
-requested GCP names and finite coordinates. Cancelled/failed jobs may leave partial outputs;
-they are not reported as successful. Project switching is disabled during an MMVII job.
-
-Native MMVII jobs need no Metashape, licence server or network; automatic PROJ network
-access is disabled for the subprocess (required grids must already be installed). Metashape
-remains an optional, separately licensed reference provider. This patch does **not** implement
-raw-photo alignment, orientation from imported tracks, or depth reconstruction.
-See [native MMVII workflow status and job API](docs/MMVII-native.md) for limits and next steps.
+**Tools ▸ MMVII ▸ Diagnostics (offline)…** reads the binary's command inventory without running
+photogrammetry or requesting a licence (`--version` is not used). **Tools ▸ Environment &
+Setup Check…** summarizes MMVII (including `MMVII-RessourceDir` layout health), RTKLIB,
+Metashape, and PROJ. See [docs/MMVII-native.md](docs/MMVII-native.md) for limits and job API.
 
 The project folder is the folder holding the images (subfolders such as MicaSense
 `0000SET/000/` are scanned too). Studio writes `studio.json` and, through MMVII,
 `MMVII-PhgrProj/` there.
+
+## Camera raw and colour depth
+
+MMVII computes on single-channel images: `cIm2D` with `eTN_U_INT2` (16-bit) or
+`eTN_REAL4`. Its `cRGBImage` is three 8-bit planes and is marked in
+`include/MMVII_Image2D.h` as "made for visu, not for intensive computation", so colour
+is not something MMVII can match on. A raw file handed to MMVII directly is read as the
+**8-bit JPEG preview** inside it, which throws away the sensor's full depth: a Canon EOS
+M CR2 holds about 13 000 distinct levels per channel against 256 in that preview.
+
+So Studio does not demosaic. *File ▸ Import ▸ Extract raw colour bands…* splits the colour
+filter array into one single-channel plane per filter — `IMG_1753_R.tif`, `_G1`, `_G2`,
+`_B` — each half width and half height, 16-bit, which MMVII reads as `U_INT2`. The four
+planes of one shot become the bands of one capture, exactly as a MicaSense rig's five
+files do, and the raw file stays in the capture as the band `Raw`. Nothing is
+interpolated: demosaicing invents detail that is correlated between channels and can
+bias tie points, while a split mosaic keeps every value a real measurement. The two
+greens are kept apart rather than averaged.
+
+Each plane is written with the camera, the focal length and **half** the sensor's
+focal-plane resolution, since its pixels cover two sensor pixels. Studio and exiftool
+read that back; MMVII does not, because it reads no EXIF from TIFF files at all (a
+synthetic TIFF whose EXIF exiftool reads fine still shows "No Exif metadata" in
+`MMVII ImageMetadata`). MMVII therefore gets the geometry two other ways, both written
+by *Extract raw colour bands…* into the project and not into the shared MMVII
+installation:
+
+- a camera in `MMVII-PhgrProj/MetaData/Std/CameraDataBase.xml` (the `LocalFolder`
+  database, which MMVII loads last and so overrides `MMVII-RessourceDir/`)
+- `ModelCam` and `Focalmm` rules in `MMVII-PhgrProj/MetaData/Std/CalcMTD.xml`, matched
+  against the plane filenames
+
+After that, `MMVII OriCreateCalib "IMG_...._G1.tif" CalibG1` succeeds, with the focal
+length in pixels halved against the full frame (22 mm / 8.7606 µm = 2511 px for the
+EOS M and its EF-M 22 mm).
+
+## Blackmagic RAW camera motion
+
+A Blackmagic Pocket Cinema Camera (firmware 7.9 and later) records a 6-DOF IMU into the
+`.braw` file: a gyroscope in rad/s and an accelerometer in m/s². Neither needs Blackmagic's
+SDK to read — a `.braw` is an ISO-BMFF container, the clip metadata is a QuickTime
+`keys`/`ilst` table in `moov/meta`, and the IMU lives in two timed-metadata tracks whose
+samples are 20-byte boxes (`mogy` for gyroscope, `moac` for accelerometer, three
+little-endian float32 each).
+
+*File ▸ Import ▸ BRAW camera motion…* reads every `.braw` in the project and writes, next to each
+clip, a `<clip>_attitude.csv` (per frame: roll, pitch, yaw and a quaternion) and a
+`<clip>.ori` for `MMVII ImportOri`:
+
+```bash
+MMVII ImportOri A004_01010039_C042.ori NXYZWPK Calib InitIMU AngU=degree
+```
+
+Two things it gives you that the pictures alone do not:
+
+- **Attitude per frame.** The accelerometer sees gravity, so roll and pitch do not drift.
+  Yaw is *not* observable from a gyroscope and accelerometer alone: it starts at zero and
+  drifts, and fixing heading needs a magnetometer, GNSS motion, or the photogrammetry.
+- **Rolling-shutter timing.** `sensor_line_time` × the captured rows gives the readout
+  time — 7.83 ms for the Pocket 4K's 1920×1080 crop, 16.22 ms at 4096×2160. On a moving
+  CMOS camera that is a systematic geometric error in every frame.
+
+Per-frame `bmdf` boxes also carry focal length (`"14mm"`), aperture, ISO, shutter angle,
+focus distance and white balance. Focal length matters most: on a zoom it can change
+during a clip. The sensor *size* is not in the file, so `KNOWN_SENSORS` in
+[braw.py](mmvii_studio/braw.py) holds published figures (Pocket 4K: 18.96 mm across 4096
+native pixels) to turn mm into pixels — 14 mm / 4.6289 µm = 3024 px. Verify those against
+your own body before trusting a calibration built on them.
+
+### Things found the hard way
+
+- **Firmware 7.9.1 lies about the IMU sample rate.** The metadata tracks always declare a
+  timescale of 999 with a sample delta of 1, i.e. 999 Hz, whatever the real rate is.
+  Measured against the video duration on one Pocket 4K: 999 Hz at 24.000 fps, but 395.6 Hz
+  at 23.976 fps, 664.1 Hz at 29.97 fps and 1030.9 Hz at 60 fps. Firmware 8.1 clips were
+  correct. Believing the declared rate on a 23.976 fps clip stretches IMU time by 2.5× and
+  ruins the integration, so `read_imu` derives the rate from the video duration whenever
+  the two disagree by more than 2%, and says so in the log.
+- **OIS does not have to be off.** Clips recorded with `ois_enable = 1` still carried a
+  full set of IMU samples, contrary to a widely repeated forum claim.
+- **The accelerometer reads about 2.4% high.** Gravity came out at 10.01–10.07 m/s² across
+  clips instead of 9.807, consistently, which is a scale error rather than noise. It does
+  not affect the gravity *direction*, so attitude is unharmed, but do not use the
+  magnitudes without calibrating.
+- **The positions in the .ori file are zeros.** An IMU gives attitude, not position;
+  integrating its accelerometer twice drifts hopelessly. MMVII's format demands X, Y and Z,
+  so they are placeholders to be replaced from GNSS or resection, or left for the bundle
+  adjustment. The angles likewise need a boresight rotation between IMU and lens before
+  they are camera angles — on the clips tested, gravity lies along the IMU's Y axis, which
+  shows up as a constant ~90° roll if you ask for `reference="gravity"`.
+
+Decoding pictures out of a `.braw` still needs Blackmagic's SDK, so the Bayer-plane
+splitting described above does not apply to BRAW.
 
 ## Notes
 
@@ -216,21 +333,23 @@ The project folder is the folder holding the images (subfolders such as MicaSens
 
 ## Installer
 
-A Windows installer (`.msi`) is built with [Briefcase](https://briefcase.readthedocs.io),
-configured under `[tool.briefcase]` in `pyproject.toml`. It bundles its own Python 3.12, so
-the target machine needs nothing else; MMVII and Metashape are not included and are found as
-described above. From the repo root:
+A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
+[Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in
+`pyproject.toml`. It bundles its own Python 3.12 so the target machine needs no Python setup.
+
+To include MMVII inside the installer, stage your built MMVII first (it is git-ignored under
+`mmvii_studio/vendor/mmvii/` and automatically picked up by Briefcase `sources = ["mmvii_studio"]`):
 
 ```bash
+python scripts/bundle_mmvii.py /path/to/MMVII
 uv tool run --python 3.12 --from briefcase briefcase create windows --no-input
 uv tool run --python 3.12 --from briefcase briefcase build windows
 uv tool run --python 3.12 --from briefcase briefcase run windows        # try the built app
 uv tool run --python 3.12 --from briefcase briefcase package windows --adhoc-sign
 ```
 
-The MSI lands in `dist/` (about 160 MB; the app is about 640 MB installed, under
-`Program Files\Kevin Griffin\MMVII Studio`). It is unsigned, so Windows SmartScreen warns on
-first install.
+The MSI lands in `dist/` (about 160 MB without MMVII; unsigned, so Windows SmartScreen warns on
+first install).
 
 If `package` stops at "Unable to unpack WiX MSI file" even though the hash was verified,
 msiexec could not read Briefcase's cache folder. Copy `wix-cli-x64.msi` from
