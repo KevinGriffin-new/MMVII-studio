@@ -163,6 +163,45 @@ def render_formula(
     return "\n".join(lines)
 
 
+def render_cask(
+    *,
+    version: str,
+    dmg_url: str,
+    dmg_sha256: str,
+    repo: str = "KevinGriffin-new/MMVII-studio",
+    arch: str = "arm64",
+) -> str:
+    """Render a Homebrew Cask (`Casks/mmvii-studio.rb`) for the signed macOS DMG."""
+    ver = version.lstrip("vV").strip()
+    if not ver:
+        raise ValueError("version must be non-empty")
+    if not _SHA256_RE.match(dmg_sha256):
+        raise ValueError(f"Invalid SHA-256 digest for macOS DMG: {dmg_sha256!r}")
+    arch_sym = ":arm64" if arch == "arm64" else ":intel"
+    lines = [
+        'cask "mmvii-studio" do',
+        f'  version "{_ruby_str(ver)}"',
+        f'  sha256 "{dmg_sha256.lower()}"',
+        "",
+        f'  url "{_ruby_str(dmg_url)}"',
+        '  name "MMVII Studio"',
+        '  desc "Desktop photogrammetry front end for IGN MMVII"',
+        f'  homepage "https://github.com/{_ruby_str(repo)}"',
+        "",
+        f"  depends_on arch: {arch_sym}",
+        "",
+        '  app "MMVII Studio.app"',
+        "",
+        "  zap trash: [",
+        '    "~/Library/Preferences/io.github.kevingriffin-new.mmvii-studio.plist",',
+        '    "~/Library/Saved Application State/io.github.kevingriffin-new.mmvii-studio.savedState",',
+        "  ]",
+        "end",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def discover_dist_artifacts(
     dist_dir: Path,
     *,
@@ -191,6 +230,26 @@ def discover_dist_artifacts(
     return found
 
 
+def discover_dmg_artifact(
+    dist_dir: Path,
+    *,
+    version: str,
+    repo: str,
+    tag: str,
+    url_mode: str = "release",
+) -> PlatformArtifact | None:
+    """Look for ``MMVII-Studio-<version>-macos-arm64.dmg`` in ``dist_dir``."""
+    ver = version.lstrip("vV").strip()
+    dist_dir = Path(dist_dir).resolve()
+    fname = f"MMVII-Studio-{ver}-macos-arm64.dmg"
+    fpath = dist_dir / fname
+    if not fpath.is_file():
+        return None
+    digest = sha256_file(fpath)
+    url = fpath.as_uri() if url_mode == "local" else release_download_url(repo, tag, fname)
+    return PlatformArtifact(platform="macos-arm64", url=url, sha256=digest, filename=fname)
+
+
 def write_sha256sums(artifacts: list[PlatformArtifact], out_path: Path) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,12 +259,12 @@ def write_sha256sums(artifacts: list[PlatformArtifact], out_path: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate Homebrew formula (mmvii-studio.rb) for MMVII Studio.")
+    ap = argparse.ArgumentParser(description="Generate Homebrew formula and optional cask for MMVII Studio.")
     ap.add_argument("--version", required=True, help="Release version (e.g. 0.1.0 or v0.1.0)")
     ap.add_argument("--repo", default="KevinGriffin-new/MMVII-studio", help="GitHub owner/repo")
     ap.add_argument("--tag", default=None, help="GitHub release tag (defaults to v<version>)")
     ap.add_argument("--from-dist-dir", type=Path, default=None,
-                    help="Scan directory for mmvii-studio-<ver>-<platform>.tar.gz files")
+                    help="Scan directory for mmvii-studio-<ver>-<platform>.tar.gz and macOS .dmg files")
     ap.add_argument("--url-mode", choices=("release", "local"), default="release",
                     help="'release' writes GitHub Release URLs; 'local' writes file:// URLs for CI smoke tests")
     ap.add_argument("--macos-arm64-sha256", default=None)
@@ -216,7 +275,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--linux-x86_64-url", default=None)
     ap.add_argument("--linux-arm64-sha256", default=None)
     ap.add_argument("--linux-arm64-url", default=None)
-    ap.add_argument("--out", type=Path, required=True, help="Output .rb formula path")
+    ap.add_argument("--dmg-file", type=Path, default=None, help="Optional macOS .dmg file for Cask generation")
+    ap.add_argument("--dmg-sha256", default=None, help="Optional macOS .dmg SHA-256 (overrides --dmg-file)")
+    ap.add_argument("--dmg-url", default=None, help="Optional macOS .dmg URL")
+    ap.add_argument("--out", type=Path, required=True, help="Output Formula .rb path")
+    ap.add_argument("--cask-out", type=Path, default=None, help="Optional Cask .rb output path")
     ap.add_argument("--sha256sums-out", type=Path, default=None, help="Optional SHA256SUMS.txt output path")
     args = ap.parse_args(argv)
 
@@ -224,10 +287,12 @@ def main(argv: list[str] | None = None) -> int:
     tag = args.tag or f"v{ver}"
 
     artifacts: list[PlatformArtifact] = []
+    dmg_art: PlatformArtifact | None = None
     if args.from_dist_dir is not None:
         artifacts.extend(
             discover_dist_artifacts(args.from_dist_dir, version=ver, repo=args.repo, tag=tag, url_mode=args.url_mode)
         )
+        dmg_art = discover_dmg_artifact(args.from_dist_dir, version=ver, repo=args.repo, tag=tag, url_mode=args.url_mode)
 
     manual_specs = (
         ("macos-arm64", args.macos_arm64_sha256, args.macos_arm64_url),
@@ -245,6 +310,24 @@ def main(argv: list[str] | None = None) -> int:
                 filename=fname,
             ))
 
+    if args.dmg_sha256:
+        fname = f"MMVII-Studio-{ver}-macos-arm64.dmg"
+        dmg_art = PlatformArtifact(
+            platform="macos-arm64",
+            url=args.dmg_url or release_download_url(args.repo, tag, fname),
+            sha256=args.dmg_sha256,
+            filename=fname,
+        )
+    elif args.dmg_file is not None and args.dmg_file.is_file():
+        fpath = args.dmg_file.resolve()
+        dmg_art = PlatformArtifact(
+            platform="macos-arm64",
+            url=args.dmg_url or (fpath.as_uri() if args.url_mode == "local"
+                                 else release_download_url(args.repo, tag, fpath.name)),
+            sha256=sha256_file(fpath),
+            filename=fpath.name,
+        )
+
     if not artifacts:
         ap.error("No platform artifacts found. Pass --from-dist-dir or at least one --<platform>-sha256.")
 
@@ -253,8 +336,18 @@ def main(argv: list[str] | None = None) -> int:
     args.out.write_text(formula, encoding="utf-8")
     print(f"Wrote Homebrew formula -> {args.out} ({len(artifacts)} platform(s))")
 
+    all_sums = list(artifacts)
+    if args.cask_out is not None and dmg_art is not None:
+        cask = render_cask(version=ver, dmg_url=dmg_art.url, dmg_sha256=dmg_art.sha256, repo=args.repo)
+        args.cask_out.parent.mkdir(parents=True, exist_ok=True)
+        args.cask_out.write_text(cask, encoding="utf-8")
+        print(f"Wrote Homebrew cask -> {args.cask_out}")
+        all_sums.append(dmg_art)
+    elif dmg_art is not None:
+        all_sums.append(dmg_art)
+
     if args.sha256sums_out is not None:
-        write_sha256sums(artifacts, args.sha256sums_out)
+        write_sha256sums(all_sums, args.sha256sums_out)
         print(f"Wrote checksums -> {args.sha256sums_out}")
     return 0
 

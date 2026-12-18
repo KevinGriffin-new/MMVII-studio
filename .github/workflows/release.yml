@@ -120,9 +120,67 @@ jobs:
             dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
           retention-days: 30
 
+  macos-app-dmg:
+    name: Build, Sign & Notarize macOS App DMG (arm64)
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stamp release version into checkout for Briefcase build
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          ver = os.environ["VER"]
+          for p, pat, rep in (
+              (Path("pyproject.toml"), r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"'),
+              (Path("mmvii_studio/__init__.py"), r'(?m)^__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"'),
+          ):
+              txt = p.read_text(encoding="utf-8")
+              p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
+          PY
+
+      - name: Build MMVII Studio.app with Briefcase
+        run: |
+          python -m pip install --upgrade pip briefcase
+          briefcase create macOS --no-input
+          briefcase build macOS
+
+      - name: Sign, package (.dmg), notarize & staple MMVII Studio.app
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          chmod +x scripts/sign_and_notarize_macos.sh
+          scripts/sign_and_notarize_macos.sh \
+            "build/mmvii-studio/macos/app/MMVII Studio.app" \
+            "dist/homebrew/MMVII-Studio-${VER}-macos-arm64.dmg"
+
+      - name: Upload signed macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg-arm64
+          path: dist/homebrew/MMVII-Studio-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+          retention-days: 30
+
   homebrew-release:
-    name: Build & Smoke-Test Homebrew Formula (macOS)
-    needs: [prepare, package-wheelhouse]
+    name: Build & Smoke-Test Homebrew Formula & Cask (macOS)
+    needs: [prepare, package-wheelhouse, macos-app-dmg]
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -138,7 +196,13 @@ jobs:
           path: dist/homebrew
           merge-multiple: true
 
-      - name: Generate local smoke-test Homebrew formula
+      - name: Download signed macOS DMG
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg-arm64
+          path: dist/homebrew
+
+      - name: Generate local smoke-test Homebrew formula & cask
         run: |
           python scripts/build_homebrew_formula.py \
             --version "${{ needs.prepare.outputs.version }}" \
@@ -146,8 +210,10 @@ jobs:
             --tag "${{ needs.prepare.outputs.tag }}" \
             --from-dist-dir dist/homebrew \
             --url-mode local \
-            --out smoke/mmvii-studio.rb
-          ruby -c smoke/mmvii-studio.rb
+            --out smoke/Formula/mmvii-studio.rb \
+            --cask-out smoke/Casks/mmvii-studio.rb
+          ruby -c smoke/Formula/mmvii-studio.rb
+          ruby -c smoke/Casks/mmvii-studio.rb
 
       - name: Smoke-test real Homebrew install & brew test
         env:
@@ -158,13 +224,16 @@ jobs:
           brew install python@3.12
           brew tap-new --no-git local/mmvii
           TAP_REPO="$(brew --repository local/mmvii)"
-          cp smoke/mmvii-studio.rb "$TAP_REPO/Formula/mmvii-studio.rb"
+          cp smoke/Formula/mmvii-studio.rb "$TAP_REPO/Formula/mmvii-studio.rb"
+          mkdir -p "$TAP_REPO/Casks"
+          cp smoke/Casks/mmvii-studio.rb "$TAP_REPO/Casks/mmvii-studio.rb"
           brew install local/mmvii/mmvii-studio
           mmvii-studio --version
           mmvii-studio --doctor
           brew test local/mmvii/mmvii-studio
+          brew info --cask local/mmvii/mmvii-studio
 
-      - name: Generate release Homebrew formula & SHA256SUMS
+      - name: Generate release Homebrew formula, cask & SHA256SUMS
         run: |
           python scripts/build_homebrew_formula.py \
             --version "${{ needs.prepare.outputs.version }}" \
@@ -173,9 +242,13 @@ jobs:
             --from-dist-dir dist/homebrew \
             --url-mode release \
             --out dist/homebrew/mmvii-studio.rb \
+            --cask-out dist/homebrew/mmvii-studio-cask.rb \
             --sha256sums-out dist/homebrew/SHA256SUMS.txt
           ruby -c dist/homebrew/mmvii-studio.rb
+          ruby -c dist/homebrew/mmvii-studio-cask.rb
           cat dist/homebrew/mmvii-studio.rb
+          echo "--- CASK ---"
+          cat dist/homebrew/mmvii-studio-cask.rb
 
       - name: Post Homebrew release summary
         run: |
@@ -183,10 +256,13 @@ jobs:
             echo "### Homebrew Release Artifacts (${{ needs.prepare.outputs.tag }})"
             echo ""
             echo "- Verified live \`brew install\` and \`brew test\` on \`macos-14\` (Apple Silicon)"
-            echo "- Platforms packaged: \`macos-arm64\`, \`linux-x86_64\`"
+            echo "- Generated macOS App DMG + Homebrew Cask (\`mmvii-studio-cask.rb\`) and Formula (\`mmvii-studio.rb\`)"
             echo ""
             echo '```bash'
             echo "brew tap ${{ github.repository_owner }}/mmvii-studio https://github.com/${{ github.repository }}"
+            echo "# macOS Desktop App (/Applications/MMVII Studio.app):"
+            echo "brew install --cask mmvii-studio"
+            echo "# CLI / Formula (macOS arm64 & Linux x86_64):"
             echo "brew install mmvii-studio"
             echo "mmvii-studio --doctor"
             echo '```'
@@ -203,12 +279,14 @@ jobs:
           name: homebrew-release-${{ needs.prepare.outputs.tag }}
           path: |
             dist/homebrew/mmvii-studio.rb
+            dist/homebrew/mmvii-studio-cask.rb
             dist/homebrew/SHA256SUMS.txt
             dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-*.tar.gz
+            dist/homebrew/MMVII-Studio-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
           retention-days: 90
 
   publish-github-release:
-    name: Publish GitHub Release & Update Formula
+    name: Publish GitHub Release & Update Formula/Cask
     needs: [prepare, homebrew-release]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-latest
@@ -234,14 +312,19 @@ jobs:
           cat > release-notes.md <<EOF
           ## MMVII Studio ${TAG}
 
-          ### Install with Homebrew (macOS Apple Silicon & Linux x86_64)
+          ### Install with Homebrew
           \`\`\`bash
           brew tap ${OWNER}/mmvii-studio https://github.com/${REPO}
+
+          # macOS Desktop App (/Applications/MMVII Studio.app, Apple Silicon):
+          brew install --cask mmvii-studio
+
+          # CLI / Formula (macOS Apple Silicon & Linux x86_64):
           brew install mmvii-studio
           mmvii-studio --doctor
           \`\`\`
 
-          Or install directly from the attached \`mmvii-studio.rb\` release asset.
+          Or download \`MMVII-Studio-${VER}-macos-arm64.dmg\` directly from the assets below.
 
           ### Checksums
           \`\`\`text
@@ -249,22 +332,23 @@ jobs:
           \`\`\`
           EOF
 
+          ASSETS=(
+            dist/homebrew/mmvii-studio.rb
+            dist/homebrew/mmvii-studio-cask.rb
+            dist/homebrew/SHA256SUMS.txt
+            dist/homebrew/MMVII-Studio-${VER}-macos-arm64.dmg
+            dist/homebrew/mmvii-studio-${VER}-*.tar.gz
+          )
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/homebrew/mmvii-studio.rb \
-              dist/homebrew/SHA256SUMS.txt \
-              dist/homebrew/mmvii-studio-${VER}-*.tar.gz \
-              --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" \
-              dist/homebrew/mmvii-studio.rb \
-              dist/homebrew/SHA256SUMS.txt \
-              dist/homebrew/mmvii-studio-${VER}-*.tar.gz \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "MMVII Studio ${TAG}" \
               --notes-file release-notes.md
           fi
 
-      - name: Update Formula/mmvii-studio.rb on main (best-effort)
+      - name: Update Formula/ and Casks/ on main (best-effort)
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
@@ -272,15 +356,16 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin main
           git checkout -B main origin/main
-          mkdir -p Formula
+          mkdir -p Formula Casks
           cp dist/homebrew/mmvii-studio.rb Formula/mmvii-studio.rb
-          if git diff --quiet Formula/mmvii-studio.rb; then
-            echo "Formula/mmvii-studio.rb already up to date."
+          cp dist/homebrew/mmvii-studio-cask.rb Casks/mmvii-studio.rb
+          if git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
+            echo "Formula and Cask already up to date."
           else
-            git add Formula/mmvii-studio.rb
-            git commit -m "chore(release): update Formula/mmvii-studio.rb for ${TAG} [skip ci]"
+            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+            git commit -m "chore(release): update Homebrew Formula and Cask for ${TAG} [skip ci]"
             if ! git push origin main; then
-              echo "::warning::Could not push Formula/mmvii-studio.rb to main (branch protection may be enabled). The formula is attached to GitHub Release ${TAG}."
+              echo "::warning::Could not push Formula/Cask to main (branch protection may be enabled). Both are attached to GitHub Release ${TAG}."
             fi
           fi
 
@@ -295,13 +380,14 @@ jobs:
             exit 0
           fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
-          mkdir -p tap-repo/Formula
+          mkdir -p tap-repo/Formula tap-repo/Casks
           cp dist/homebrew/mmvii-studio.rb tap-repo/Formula/mmvii-studio.rb
+          cp dist/homebrew/mmvii-studio-cask.rb tap-repo/Casks/mmvii-studio.rb
           cd tap-repo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet Formula/mmvii-studio.rb; then
-            git add Formula/mmvii-studio.rb
+          if ! git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
+            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
             git commit -m "mmvii-studio ${TAG}"
             git push origin HEAD
           fi

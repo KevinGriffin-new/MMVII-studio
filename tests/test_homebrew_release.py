@@ -65,11 +65,15 @@ def test_package_wheelhouse_no_deps_and_formula_generation(tmp_path):
         assert manifest["version"] == "0.2.0rc1"
         assert manifest["platform"] == "macos-arm64"
 
-    # Also drop a synthetic linux-x86_64 tarball to exercise multi-platform formula blocks
+    # Drop a synthetic linux-x86_64 tarball and macOS DMG to test Formula + Cask together
     lin_tar = dist / "mmvii-studio-0.2.0rc1-linux-x86_64.tar.gz"
     shutil.copy2(tar_path, lin_tar)
+    dmg_path = dist / "MMVII-Studio-0.2.0rc1-macos-arm64.dmg"
+    dmg_path.write_bytes(b"synthetic-dmg-payload-for-sha256-test")
+    dmg_digest = hb.sha256_file(dmg_path)
 
     rb_release = tmp_path / "release" / "mmvii-studio.rb"
+    cask_release = tmp_path / "release" / "mmvii-studio-cask.rb"
     sums_path = tmp_path / "release" / "SHA256SUMS.txt"
     rc = hb.main([
         "--version", "v0.2.0rc1",
@@ -77,6 +81,7 @@ def test_package_wheelhouse_no_deps_and_formula_generation(tmp_path):
         "--from-dist-dir", str(dist),
         "--url-mode", "release",
         "--out", str(rb_release),
+        "--cask-out", str(cask_release),
         "--sha256sums-out", str(sums_path),
     ])
     assert rc == 0
@@ -93,24 +98,33 @@ def test_package_wheelhouse_no_deps_and_formula_generation(tmp_path):
     assert '"--no-index"' in rb_text
     assert 'mmvii-studio --doctor' in rb_text
 
+    cask_text = cask_release.read_text(encoding="utf-8")
+    assert 'cask "mmvii-studio" do' in cask_text
+    assert 'app "MMVII Studio.app"' in cask_text
+    assert dmg_digest in cask_text
+    assert "MMVII-Studio-0.2.0rc1-macos-arm64.dmg" in cask_text
+
     sums_lines = sums_path.read_text(encoding="utf-8").strip().splitlines()
-    assert len(sums_lines) == 2
-    assert all(digest in ln for ln in sums_lines)
+    assert len(sums_lines) == 3
+    assert any(dmg_digest in ln and "MMVII-Studio-0.2.0rc1-macos-arm64.dmg" in ln for ln in sums_lines)
 
     # Local smoke-test mode uses file:// URIs
     rb_local = tmp_path / "smoke" / "mmvii-studio.rb"
+    cask_local = tmp_path / "smoke" / "mmvii-studio-cask.rb"
     rc2 = hb.main([
         "--version", "0.2.0rc1",
         "--from-dist-dir", str(dist),
         "--url-mode", "local",
         "--out", str(rb_local),
+        "--cask-out", str(cask_local),
     ])
     assert rc2 == 0
     assert "file://" in rb_local.read_text(encoding="utf-8")
+    assert "file://" in cask_local.read_text(encoding="utf-8")
 
     # Validate Ruby syntax whenever ruby is installed on the host/CI runner
     if shutil.which("ruby"):
-        for f in (rb_release, rb_local):
+        for f in (rb_release, cask_release, rb_local, cask_local):
             proc = subprocess.run(["ruby", "-c", str(f)], capture_output=True, text=True)
             assert proc.returncode == 0, proc.stderr
 
@@ -128,18 +142,38 @@ def test_formula_validation_errors():
             version="0.1.0",
             artifacts=[hb.PlatformArtifact("solaris-sparc", "https://example.com/a.tar.gz", "0" * 64)],
         )
+    with pytest.raises(ValueError):
+        hb.render_cask(version="0.1.0", dmg_url="https://example.com/a.dmg", dmg_sha256="short")
 
 
-def test_release_workflow_exists_and_wires_homebrew():
+def test_macos_signing_assets_and_release_workflow():
+    import plistlib
+
+    ent_path = ROOT / "packaging" / "macos" / "entitlements.plist"
+    assert ent_path.is_file()
+    ent = plistlib.loads(ent_path.read_bytes())
+    assert ent["com.apple.security.cs.allow-unsigned-executable-memory"] is True
+    assert ent["com.apple.security.cs.disable-library-validation"] is True
+
+    sign_sh = ROOT / "scripts" / "sign_and_notarize_macos.sh"
+    assert sign_sh.is_file()
+    if shutil.which("bash"):
+        proc = subprocess.run(["bash", "-n", str(sign_sh)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
     wf = ROOT / ".github" / "workflows" / "release.yml"
     assert wf.is_file()
     text = wf.read_text(encoding="utf-8")
     for required in (
         "package_wheelhouse.py",
         "build_homebrew_formula.py",
+        "sign_and_notarize_macos.sh",
+        "APPLE_CERT_P12_BASE64",
         "brew install local/mmvii/mmvii-studio",
         "brew test local/mmvii/mmvii-studio",
         "mmvii-studio.rb",
+        "mmvii-studio-cask.rb",
+        "Casks/mmvii-studio.rb",
         "SHA256SUMS.txt",
         "macos-14",
     ):
