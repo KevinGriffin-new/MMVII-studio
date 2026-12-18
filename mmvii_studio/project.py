@@ -53,13 +53,17 @@ class Project:
     # ---------- images ----------
     def scan_images(self, progress: Callable[[int, int, str], bool] | None = None):
         """Read metadata of every image under root. progress(i, n, name) returns False to cancel."""
+        prev = {im.path: (im.quality, im.enabled) for im in self.images}
         paths = find_images(self.root)
         images, errors = [], []
         for i, p in enumerate(paths):
             if progress and progress(i, len(paths), p.name) is False:
                 break
             try:
-                images.append(read_image_info(p, self.root))
+                info = read_image_info(p, self.root)
+                if info.path in prev:
+                    info.quality, info.enabled = prev[info.path]
+                images.append(info)
             except Exception as e:  # unreadable or non-image file
                 errors.append(f"{p.relative_to(self.root)}: {e}")
         group_captures(images)

@@ -243,3 +243,11 @@ def export_with_mmvii(root: Path, out_set: str, store: MarkerStore, *,
     return mmvii.run(args, cwd=root, timeout=timeout, exe=executable, on_log=on_log,
                      cancel=cancel, job_dir=mmvii.new_job_dir(root, "import-mesim"),
                      validate_outputs=validate)
+
+
+def list_mmvii_mesim_sets(root: Path) -> list[str]:
+    """List MMVII 2D marker measurement folders under MMVII-PhgrProj/PointsMeasure/."""
+    base = Path(root) / _MESIM_DIR
+    if not base.is_dir():
+        return []
+    return sorted(d.name for d in base.iterdir() if d.is_dir())
