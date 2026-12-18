@@ -1,0 +1,394 @@
+name: Release & Homebrew Formula
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (optional; defaults to pyproject.toml version, e.g. 0.1.0)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with Homebrew artifacts (leave false for dry-run artifacts only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Verify Suite & Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install headless Qt / OpenGL system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libglib2.0-0 libdbus-1-3 libfontconfig1 \
+            libxkbcommon0 libx11-xcb1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Resolve release version
+        id: ver
+        env:
+          PYTHONPATH: "."
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          from scripts.package_wheelhouse import normalize_version, read_pyproject_version
+
+          raw = os.environ.get("INPUT_VERSION", "").strip()
+          if not raw and os.environ.get("REF_TYPE") == "tag":
+              raw = os.environ.get("REF_NAME", "").strip()
+          ver = normalize_version(raw) if raw else normalize_version(read_pyproject_version())
+          tag = f"v{ver}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ver}\n")
+              fh.write(f"tag={tag}\n")
+          print(f"Resolved release version={ver} tag={tag}")
+          PY
+
+      - name: Install MMVII Studio & run release gate (tests + CI benchmarks)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PROJ_NETWORK: "OFF"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]"
+          pytest -q tests
+          python scripts/bench_studio.py --preset ci --check-budgets
+
+  package-wheelhouse:
+    name: Build Wheelhouse (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-14
+            platform: macos-arm64
+          - os: ubuntu-latest
+            platform: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Upgrade pip and build tools
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+
+      - name: Package offline wheelhouse tarball
+        run: |
+          python scripts/package_wheelhouse.py \
+            --out-dir dist/homebrew \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --platform "${{ matrix.platform }}"
+
+      - name: Upload wheelhouse tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheelhouse-${{ matrix.platform }}
+          path: |
+            dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz
+            dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+          retention-days: 30
+
+  macos-app-dmg:
+    name: Build, Sign & Notarize macOS App DMG (arm64)
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stamp release version into checkout for Briefcase build
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          ver = os.environ["VER"]
+          for p, pat, rep in (
+              (Path("pyproject.toml"), r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"'),
+              (Path("mmvii_studio/__init__.py"), r'(?m)^__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"'),
+          ):
+              txt = p.read_text(encoding="utf-8")
+              p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
+          PY
+
+      - name: Build MMVII Studio.app with Briefcase
+        run: |
+          python -m pip install --upgrade pip briefcase
+          briefcase create macOS --no-input
+          briefcase build macOS
+
+      - name: Sign, package (.dmg), notarize & staple MMVII Studio.app
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          chmod +x scripts/sign_and_notarize_macos.sh
+          scripts/sign_and_notarize_macos.sh \
+            "build/mmvii-studio/macos/app/MMVII Studio.app" \
+            "dist/homebrew/MMVII-Studio-${VER}-macos-arm64.dmg"
+
+      - name: Upload signed macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg-arm64
+          path: dist/homebrew/MMVII-Studio-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+          retention-days: 30
+
+  homebrew-release:
+    name: Build & Smoke-Test Homebrew Formula & Cask (macOS)
+    needs: [prepare, package-wheelhouse, macos-app-dmg]
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download platform wheelhouse tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheelhouse-*
+          path: dist/homebrew
+          merge-multiple: true
+
+      - name: Download signed macOS DMG
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg-arm64
+          path: dist/homebrew
+
+      - name: Generate local smoke-test Homebrew formula & cask
+        run: |
+          python scripts/build_homebrew_formula.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --from-dist-dir dist/homebrew \
+            --url-mode local \
+            --out smoke/Formula/mmvii-studio.rb \
+            --cask-out smoke/Casks/mmvii-studio.rb
+          ruby -c smoke/Formula/mmvii-studio.rb
+          ruby -c smoke/Casks/mmvii-studio.rb
+
+      - name: Smoke-test real Homebrew install & brew test
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          PROJ_NETWORK: "OFF"
+        run: |
+          brew install python@3.12
+          brew tap-new --no-git local/mmvii
+          TAP_REPO="$(brew --repository local/mmvii)"
+          cp smoke/Formula/mmvii-studio.rb "$TAP_REPO/Formula/mmvii-studio.rb"
+          mkdir -p "$TAP_REPO/Casks"
+          cp smoke/Casks/mmvii-studio.rb "$TAP_REPO/Casks/mmvii-studio.rb"
+          brew install local/mmvii/mmvii-studio
+          mmvii-studio --version
+          mmvii-studio --doctor
+          brew test local/mmvii/mmvii-studio
+          brew info --cask local/mmvii/mmvii-studio
+
+      - name: Generate release Homebrew formula, cask & SHA256SUMS
+        run: |
+          python scripts/build_homebrew_formula.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --from-dist-dir dist/homebrew \
+            --url-mode release \
+            --out dist/homebrew/mmvii-studio.rb \
+            --cask-out dist/homebrew/mmvii-studio-cask.rb \
+            --sha256sums-out dist/homebrew/SHA256SUMS.txt
+          ruby -c dist/homebrew/mmvii-studio.rb
+          ruby -c dist/homebrew/mmvii-studio-cask.rb
+          cat dist/homebrew/mmvii-studio.rb
+          echo "--- CASK ---"
+          cat dist/homebrew/mmvii-studio-cask.rb
+
+      - name: Post Homebrew release summary
+        run: |
+          {
+            echo "### Homebrew Release Artifacts (${{ needs.prepare.outputs.tag }})"
+            echo ""
+            echo "- Verified live \`brew install\` and \`brew test\` on \`macos-14\` (Apple Silicon)"
+            echo "- Generated macOS App DMG + Homebrew Cask (\`mmvii-studio-cask.rb\`) and Formula (\`mmvii-studio.rb\`)"
+            echo ""
+            echo '```bash'
+            echo "brew tap ${{ github.repository_owner }}/mmvii-studio https://github.com/${{ github.repository }}"
+            echo "# macOS Desktop App (/Applications/MMVII Studio.app):"
+            echo "brew install --cask mmvii-studio"
+            echo "# CLI / Formula (macOS arm64 & Linux x86_64):"
+            echo "brew install mmvii-studio"
+            echo "mmvii-studio --doctor"
+            echo '```'
+            echo ""
+            echo "#### SHA-256 Checksums"
+            echo '```text'
+            cat dist/homebrew/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Homebrew release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-release-${{ needs.prepare.outputs.tag }}
+          path: |
+            dist/homebrew/mmvii-studio.rb
+            dist/homebrew/mmvii-studio-cask.rb
+            dist/homebrew/SHA256SUMS.txt
+            dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-*.tar.gz
+            dist/homebrew/MMVII-Studio-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+          retention-days: 90
+
+  publish-github-release:
+    name: Publish GitHub Release & Update Formula/Cask
+    needs: [prepare, homebrew-release]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Homebrew release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: homebrew-release-${{ needs.prepare.outputs.tag }}
+          path: dist/homebrew
+
+      - name: Create or update GitHub Release with Homebrew artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## MMVII Studio ${TAG}
+
+          ### Install with Homebrew
+          \`\`\`bash
+          brew tap ${OWNER}/mmvii-studio https://github.com/${REPO}
+
+          # macOS Desktop App (/Applications/MMVII Studio.app, Apple Silicon):
+          brew install --cask mmvii-studio
+
+          # CLI / Formula (macOS Apple Silicon & Linux x86_64):
+          brew install mmvii-studio
+          mmvii-studio --doctor
+          \`\`\`
+
+          Or download \`MMVII-Studio-${VER}-macos-arm64.dmg\` directly from the assets below.
+
+          ### Checksums
+          \`\`\`text
+          $(cat dist/homebrew/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          ASSETS=(
+            dist/homebrew/mmvii-studio.rb
+            dist/homebrew/mmvii-studio-cask.rb
+            dist/homebrew/SHA256SUMS.txt
+            dist/homebrew/MMVII-Studio-${VER}-macos-arm64.dmg
+            dist/homebrew/mmvii-studio-${VER}-*.tar.gz
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "MMVII Studio ${TAG}" \
+              --notes-file release-notes.md
+          fi
+
+      - name: Update Formula/ and Casks/ on main (best-effort)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          mkdir -p Formula Casks
+          cp dist/homebrew/mmvii-studio.rb Formula/mmvii-studio.rb
+          cp dist/homebrew/mmvii-studio-cask.rb Casks/mmvii-studio.rb
+          if git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
+            echo "Formula and Cask already up to date."
+          else
+            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+            git commit -m "chore(release): update Homebrew Formula and Cask for ${TAG} [skip ci]"
+            if ! git push origin main; then
+              echo "::warning::Could not push Formula/Cask to main (branch protection may be enabled). Both are attached to GitHub Release ${TAG}."
+            fi
+          fi
+
+      - name: Optional dedicated Homebrew tap sync (if HOMEBREW_TAP_REPO & HOMEBREW_TAP_TOKEN secrets are set)
+        env:
+          TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if [ -z "$TAP_REPO" ] || [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_REPO / HOMEBREW_TAP_TOKEN not set; skipping dedicated tap sync."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula tap-repo/Casks
+          cp dist/homebrew/mmvii-studio.rb tap-repo/Formula/mmvii-studio.rb
+          cp dist/homebrew/mmvii-studio-cask.rb tap-repo/Casks/mmvii-studio.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
+            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+            git commit -m "mmvii-studio ${TAG}"
+            git push origin HEAD
+          fi

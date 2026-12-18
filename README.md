@@ -343,7 +343,62 @@ splitting described above does not apply to BRAW.
 - **GCP files.** MMVII splits fields on spaces and commas, so empty CSV fields would shift
   columns. Studio writes a clean `GCP-<set>.txt` file and imports that instead.
 
-## Installer
+## Installer & Homebrew Releases
+
+### Homebrew (macOS Apple Silicon & Linux x86_64)
+
+Tagged releases (`v*`) and manual runs of `.github/workflows/release.yml` build:
+- A standalone macOS `MMVII Studio.app` `.dmg` (`MMVII-Studio-<ver>-macos-arm64.dmg`), signed with
+  your Apple Developer ID certificate + Hardened Runtime and notarized/stapled via `xcrun notarytool`
+  when Apple secrets are configured (falling back to ad-hoc signing for dry-runs), paired with a
+  **Homebrew Cask** (`Casks/mmvii-studio.rb`).
+- Self-contained offline wheelhouse tarballs (`mmvii-studio-<ver>-macos-arm64.tar.gz`,
+  `mmvii-studio-<ver>-linux-x86_64.tar.gz`) paired with a **Homebrew Formula**
+  (`Formula/mmvii-studio.rb`), live smoke-tested with `brew install` + `brew test` on `macos-14`.
+
+Once a release tag (e.g. `v0.1.0`) is published:
+
+```bash
+brew tap KevinGriffin-new/mmvii-studio https://github.com/KevinGriffin-new/MMVII-studio
+
+# macOS Desktop App (/Applications/MMVII Studio.app, signed & notarized):
+brew install --cask mmvii-studio
+
+# CLI / Formula (macOS Apple Silicon & Linux x86_64):
+brew install mmvii-studio
+mmvii-studio --doctor
+mmvii-studio [project-folder]
+```
+
+#### Apple Developer ID Signing & Notarization Secrets (GitHub Actions)
+
+Add these 5 secrets under **Repository Settings ▸ Secrets and variables ▸ Actions** (same names
+used in `music-chop`). Tagged releases (`v*`) fail fast if signing or notarization secrets are
+missing so an unsigned build is never published; manual dry-runs (`publish_release: false`)
+fall back to ad-hoc signing until secrets are added.
+
+| Secret | Required for | How to obtain |
+|---|---|---|
+| `MACOS_CERT_P12` | Developer ID signing | Export *Developer ID Application* cert + private key from Keychain Access as `.p12`, then `base64 -i cert.p12 \| pbcopy` |
+| `MACOS_CERT_PASSWORD` | Developer ID signing | Password chosen when exporting the `.p12` |
+| `APPLE_ID` | Notarization | Apple Developer account email |
+| `APPLE_APP_PASSWORD` | Notarization | App-specific password (`appleid.apple.com` ▸ Sign-In & Security) |
+| `APPLE_TEAM_ID` | Notarization | 10-character Apple Developer Team ID |
+| `APPLE_API_KEY_P8_BASE64` / `_ID` / `_ISSUER_ID` | Optional alternative | App Store Connect API key (used if `APPLE_ID` is unset) |
+
+Local macOS signing & notarization also works directly against your existing keychain profile:
+```bash
+DEVELOPER_ID="Developer ID Application: ..." NOTARY_PROFILE=your-notary-profile \
+  scripts/sign_and_notarize_macos.sh "build/mmvii-studio/macos/app/MMVII Studio.app" dist/MMVII-Studio.dmg
+```
+
+To build a dry-run Homebrew release bundle without publishing a GitHub Release, trigger
+*Actions ▸ Release & Homebrew Formula ▸ Run workflow* (leaving `publish_release` unchecked)
+and download `homebrew-release-v<ver>`. You can also optionally set repository secrets
+`HOMEBREW_TAP_REPO` (e.g. `KevinGriffin-new/homebrew-tap`) and `HOMEBREW_TAP_TOKEN` so tagged
+releases automatically push `Formula/mmvii-studio.rb` and `Casks/mmvii-studio.rb` to a dedicated tap.
+
+### Standalone native installer (Briefcase)
 
 A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
 [Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in
