@@ -36,6 +36,7 @@ from . import lens as lensmod
 from . import mmvii_ori
 from . import ortho as orthomod
 from . import quality as qualmod
+from . import reflectance as reflmod
 from . import tiepoints as tpmod
 
 
@@ -53,6 +54,8 @@ class Preset:
     ortho_cams: int
     ortho_img_size: tuple[int, int]
     ortho_grid: int
+    refl_frames: int
+    refl_size: tuple[int, int]
     # Generous wall-clock CI budgets (seconds). Tuned to catch algorithmic regressions
     # (e.g. accidental O(N^2) or unvectorized loops) without flaking on shared runners.
     budgets_s: dict[str, float]
@@ -72,6 +75,8 @@ PRESETS: dict[str, Preset] = {
         ortho_cams=4,
         ortho_img_size=(320, 240),
         ortho_grid=200,
+        refl_frames=4,
+        refl_size=(640, 480),
         budgets_s={
             "quality": 5.0,
             "track_build": 2.0,
@@ -79,6 +84,7 @@ PRESETS: dict[str, Preset] = {
             "clean_tiepoints": 3.0,
             "mmvii_ori_io": 2.0,
             "ortho_diff": 4.0,
+            "reflectance": 2.0,
         },
     ),
     "ci": Preset(
@@ -94,6 +100,8 @@ PRESETS: dict[str, Preset] = {
         ortho_cams=6,
         ortho_img_size=(400, 300),
         ortho_grid=400,
+        refl_frames=12,
+        refl_size=(1280, 960),
         budgets_s={
             "quality": 8.0,
             "track_build": 4.0,
@@ -101,6 +109,7 @@ PRESETS: dict[str, Preset] = {
             "clean_tiepoints": 5.0,
             "mmvii_ori_io": 4.0,
             "ortho_diff": 8.0,
+            "reflectance": 4.0,
         },
     ),
     "medium": Preset(
@@ -116,6 +125,8 @@ PRESETS: dict[str, Preset] = {
         ortho_cams=9,
         ortho_img_size=(600, 450),
         ortho_grid=800,
+        refl_frames=40,
+        refl_size=(1280, 960),
         budgets_s={
             "quality": 25.0,
             "track_build": 15.0,
@@ -123,6 +134,7 @@ PRESETS: dict[str, Preset] = {
             "clean_tiepoints": 12.0,
             "mmvii_ori_io": 10.0,
             "ortho_diff": 20.0,
+            "reflectance": 10.0,
         },
     ),
     "large": Preset(
@@ -138,6 +150,8 @@ PRESETS: dict[str, Preset] = {
         ortho_cams=16,
         ortho_img_size=(800, 600),
         ortho_grid=1500,
+        refl_frames=120,
+        refl_size=(1600, 1200),
         budgets_s={
             "quality": 90.0,
             "track_build": 60.0,
@@ -145,6 +159,7 @@ PRESETS: dict[str, Preset] = {
             "clean_tiepoints": 45.0,
             "mmvii_ori_io": 30.0,
             "ortho_diff": 60.0,
+            "reflectance": 30.0,
         },
     ),
 }
@@ -156,6 +171,7 @@ ALL_CASES: tuple[str, ...] = (
     "clean_tiepoints",
     "mmvii_ori_io",
     "ortho_diff",
+    "reflectance",
 )
 
 
@@ -473,6 +489,55 @@ def _bench_ortho_diff(preset: Preset, work: Path) -> BenchResult:
     )
 
 
+def _bench_reflectance(preset: Preset, _work: Path) -> BenchResult:
+    w, h = preset.refl_size
+    rng = np.random.default_rng(404)
+    raw_nir = rng.integers(8000, 48000, size=(h, w), dtype=np.uint16)
+    raw_red = rng.integers(5000, 30000, size=(h, w), dtype=np.uint16)
+    meta_nir = reflmod.RadiometryMeta(
+        path="nir.tif", width=w, height=h, band="NIR", wavelength_nm=840.0,
+        bit_depth=16, black_level=4800.0, vignette_center=(w * 0.5, h * 0.5),
+        vignette_poly=(-2.5e-4, 3.0e-7, -1.0e-10), rad_a1=0.002, rad_a2=1e-7, rad_a3=1e-6,
+        exposure_s=0.001, gain=2.0, irradiance=0.85,
+    )
+    meta_red = reflmod.RadiometryMeta(
+        path="red.tif", width=w, height=h, band="Red", wavelength_nm=668.0,
+        bit_depth=16, black_level=4800.0, vignette_center=(w * 0.5, h * 0.5),
+        vignette_poly=(-2.2e-4, 2.5e-7, -8.0e-11), rad_a1=0.0018, rad_a2=1e-7, rad_a3=1e-6,
+        exposure_s=0.001, gain=2.0, irradiance=0.92,
+    )
+    cal_nir = reflmod.PanelCalibration("NIR", "panel.tif", 0.49, 0.5, 0.98, 0.80, (0, 0, 10, 10))
+    cal_red = reflmod.PanelCalibration("Red", "panel.tif", 0.49, 0.5, 0.98, 0.90, (0, 0, 10, 10))
+    n_frames = preset.refl_frames
+
+    def run() -> str:
+        vig_n = reflmod.vignette_map(h, w, meta_nir.vignette_center, meta_nir.vignette_poly)
+        vig_r = reflmod.vignette_map(h, w, meta_red.vignette_center, meta_red.vignette_poly)
+        last_med = 0.0
+        for _ in range(n_frames):
+            rn = reflmod.radiance_to_reflectance(
+                reflmod.raw_to_radiance(raw_nir, meta_nir, vig=vig_n),
+                cal_nir, img_irradiance=meta_nir.irradiance,
+            )
+            rr = reflmod.radiance_to_reflectance(
+                reflmod.raw_to_radiance(raw_red, meta_red, vig=vig_r),
+                cal_red, img_irradiance=meta_red.irradiance,
+            )
+            ndvi = reflmod.evaluate_band_math(reflmod.INDEX_PRESETS["NDVI"], {"NIR": rn, "Red": rr})
+            last_med = float(np.nanmedian(ndvi))
+        return f"median NDVI={last_med:.3f}"
+
+    mpx = (n_frames * w * h * 2) / 1e6
+    return _measure(
+        "reflectance",
+        f"{n_frames} dual-band frames ({w}x{h}) + NDVI",
+        mpx,
+        "Mpx",
+        preset.budgets_s.get("reflectance"),
+        run,
+    )
+
+
 _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "quality": _bench_quality,
     "track_build": _bench_track_build,
@@ -480,6 +545,7 @@ _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "clean_tiepoints": _bench_clean_tiepoints,
     "mmvii_ori_io": _bench_mmvii_ori_io,
     "ortho_diff": _bench_ortho_diff,
+    "reflectance": _bench_reflectance,
 }
 
 

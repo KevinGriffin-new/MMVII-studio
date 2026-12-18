@@ -27,6 +27,9 @@ from .. import mmvii_sfm
 from .. import ortho as orthomod
 from .. import ppk
 from .. import quality as qualmod
+from .. import reflectance as reflmod
+from .. import rig as rigmod
+from .. import targets as targmod
 from .. import tiepoints as tpmod
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from ..raw import bayer_camera, extract_bayer_planes, read_raw_info
@@ -47,6 +50,8 @@ from .reference_dock import CameraRefRow, MarkerRefRow, ReferencePane, ScaleBarR
 from .scene_view import SceneCamera, SceneView
 from .sfm_dialogs import (AnalyzeQualityDialog, CleanTiePointsDialog,
                           NativeAlignDialog, OptimizeCamerasDialog)
+from .targets_ms_dialogs import (CalibrateReflectanceDialog, DetectTargetsDialog,
+                                 PrintTargetsDialog, RigCalibrationDialog, ScaleBarsDialog)
 from .workspace_dock import WorkspacePane
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
@@ -142,6 +147,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.qc_view, "QC")
         self._project_gcps: list[tuple[str, float, float, float]] = []
         self.marker_store = markers.MarkerStore()
+        self.scalebar_store = targmod.ScaleBarStore()
         self.ms_products: ms.ProductsResult | None = None
         self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
@@ -163,6 +169,7 @@ class MainWindow(QMainWindow):
         self.workspace_pane.addChunkRequested.connect(self._add_chunk)
         self.workspace_pane.addPhotosRequested.connect(self.scan_images)
         self.workspace_pane.addMarkerRequested.connect(self.import_gcps)
+        self.workspace_pane.addScaleBarRequested.connect(self.manage_scalebars)
         self.workspace_pane.imageSelected.connect(self.select_image)
         self.workspace_pane.imageActivated.connect(self.open_photo)
         self.workspace_pane.mmviiOriActivated.connect(self.set_mmvii_orientation)
@@ -322,11 +329,28 @@ class MainWindow(QMainWindow):
 
         # 8. Tools (MMVII native + Metashape reference + Calibration)
         m = self.menuBar().addMenu("&Tools")
+        markers_menu = m.addMenu("&Markers")
+        self.act_detect_targets = self._action(markers_menu, "&Detect Markers (Coded Targets / AprilTag)…",
+                                               self.detect_coded_targets)
+        self.act_print_targets = self._action(markers_menu, "&Print / Generate Coded Targets…",
+                                              self.print_coded_targets)
+        markers_menu.addSeparator()
+        self.act_scalebars = self._action(markers_menu, "&Scale Bars (MMVII ImportOBS)…",
+                                          self.manage_scalebars)
+
         tp_menu = m.addMenu("&Tie Points")
         self.act_import_tiepoints = self._action(tp_menu, "&Import NIXY Tie Points…", self.import_nixy_tiepoints)
         self.act_clean_tiepoints = self._action(tp_menu, "&Clean Tie Points…", self.clean_tiepoints)
 
+        cam_menu = m.addMenu("&Camera")
+        self.act_rig_calib = self._action(cam_menu, "&Multispectral Rigid Rig (MMVII BlockInstr)…",
+                                          self.calibrate_rig)
+        self._action(cam_menu, "Camera &Calibration (Cameras & lenses tab)",
+                     lambda: self.tabs.setCurrentWidget(self.lens_view))
+
         self.act_optimize_cameras = self._action(m, "&Optimize Cameras (MMVII OriBundleAdj)…", self.optimize_cameras)
+        self.act_calibrate_reflectance = self._action(m, "Calibrate &Reflectance (Panel / DLS)…",
+                                                      self.calibrate_reflectance)
         m.addAction(self.act_analyze_quality)
         m.addSeparator()
 
@@ -411,7 +435,9 @@ class MainWindow(QMainWindow):
         has = self.project is not None
         native = self.native_worker is not None
         for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori,
-                  self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align):
+                  self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align,
+                  self.act_detect_targets, self.act_print_targets, self.act_scalebars,
+                  self.act_rig_calib, self.act_calibrate_reflectance):
             a.setEnabled(has and not native)
         self.act_raw.setEnabled(has and not native and any(im.is_raw for im in self.project.images))
         self.act_braw.setEnabled(has and not native)
@@ -459,6 +485,7 @@ class MainWindow(QMainWindow):
         self.project = Project.open(root)
         self.mmvii_ori = None
         self.marker_store = markers.MarkerStore.load(self.project.root)
+        self.scalebar_store = targmod.ScaleBarStore.load(self.project.root)
         recent = [str(root)] + [p for p in self.settings.value("recent", [], type=list) if p != str(root)]
         self.settings.setValue("recent", recent[:10])
         self._fill_recent()
@@ -755,6 +782,19 @@ class MainWindow(QMainWindow):
                                 f"{len(result.orientation.poses)} poses, "
                                 f"{len(result.orientation.calibrations)} calibration(s)")
             self.refresh_all()
+        elif (isinstance(result, tuple) and len(result) == 4
+              and result[0] == "target_extract"):
+            _, _res, obs, load_into_store = result
+            self.append_log(
+                f"MMVII {self.native_purpose} succeeded: detected {len(obs)} target observation(s). "
+                "Timings and logs: Studio-MMVII/jobs/"
+            )
+            if load_into_store and obs and self.project is not None:
+                for o in obs:
+                    self.marker_store.set_obs(o)
+                self.marker_store.save(self.project.root)
+                self.append_log(f"Imported {len(obs)} target observation(s) into Studio MarkerStore.")
+            self.refresh_all()
         else:
             self.append_log(f"MMVII {self.native_purpose} succeeded. Timings and logs: Studio-MMVII/jobs/")
             self.refresh_all()
@@ -944,6 +984,8 @@ class MainWindow(QMainWindow):
         gcp2d = markers.list_mmvii_mesim_sets(p.root)
         dlg = OptimizeCamerasDialog(
             oris, tiep_dirs, gcp3d, gcp2d,
+            topo_dirs=targmod.list_mmvii_topo_dirs(p.root),
+            block_dirs=rigmod.list_mmvii_blocks(p.root),
             image_pattern=self._default_image_pattern(),
             active_ori=self.mmvii_ori.name if self.mmvii_ori else oris[0],
             control_names=self.reference_pane.control_marker_names(),
@@ -955,6 +997,149 @@ class MainWindow(QMainWindow):
         cfg = dlg.optimize_config()
         self._start_mmvii(f"Optimize Cameras ({cfg.out_ori})",
                           mmvii_sfm.run_optimize_cameras, project_dir=p.root, cfg=cfg)
+
+    # ---------------- Phase 4: coded targets, scale bars, rig & reflectance ----------------
+    def detect_coded_targets(self):
+        p = self.project
+        if not p:
+            return
+        dlg = DetectTargetsDialog(p.root, self._default_image_pattern(), self)
+        if not dlg.exec():
+            return
+        mode = dlg.detector_mode()
+        load_into_store = dlg.cb_load_store.isChecked()
+        if mode == "mmvii_circ":
+            cfg = dlg.extract_config()
+
+            def _run_extract(cancel=None, on_log=None):
+                res, obs = targmod.extract_mmvii_targets(p.root, cfg, cancel=cancel, on_log=on_log)
+                return ("target_extract", res, obs, load_into_store)
+
+            self._start_mmvii(f"Detect Coded Targets ({cfg.out_mesim_set})", _run_extract)
+            return
+
+        # Optional OpenCV AprilTag / ArUco detector
+        band = self.band_filter.currentText()
+        imgs = [im.path for im in p.images
+                if im.enabled and (band in (ALL_BANDS, "") or im.band == band)]
+        if not imgs:
+            QMessageBox.information(self, "Detect Coded Targets", "No enabled images to scan.")
+            return
+        try:
+            obs = targmod.detect_apriltags_opencv(
+                p.root, imgs, dictionary=dlg.april_dict.currentText(),
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Detect Coded Targets", str(e))
+            return
+        self.append_log(f"OpenCV AprilTag/ArUco detected {len(obs)} observation(s) across {len(imgs)} image(s).")
+        if load_into_store and obs:
+            for o in obs:
+                self.marker_store.set_obs(o)
+            self.marker_store.save(p.root)
+            self.refresh_views()
+
+    def print_coded_targets(self):
+        p = self.project
+        if not p:
+            return
+        dlg = PrintTargetsDialog(self)
+        if not dlg.exec():
+            return
+        cfg = dlg.encoding_config()
+        self._start_mmvii(
+            f"Generate Coded Targets ({cfg.target_type})",
+            targmod.generate_mmvii_targets, project_dir=p.root, cfg=cfg,
+        )
+
+    def manage_scalebars(self):
+        p = self.project
+        if not p:
+            return
+        marker_names = sorted({n for n, *_ in self._project_gcps} | set(self.marker_store.markers()))
+        gcp_map = {n: (x, y, z) for n, x, y, z in self._project_gcps}
+        evals = targmod.evaluate_scalebars(
+            self.scalebar_store.bars, self.mmvii_ori, self.marker_store, gcp_coords=gcp_map,
+        )
+        dlg = ScaleBarsDialog(self.scalebar_store.bars, marker_names, evals, self)
+        if not dlg.exec():
+            return
+        self.scalebar_store.bars = dlg.bars
+        self.scalebar_store.save(p.root)
+        self.append_log(f"Saved {len(self.scalebar_store.bars)} scale bar(s) to Studio-ScaleBars/scalebars.json")
+        if dlg.export_to_mmvii and any(b.enabled for b in self.scalebar_store.bars):
+            topo_dir = dlg.topo_dir_name()
+            self._start_mmvii(
+                f"ImportOBS ({topo_dir})",
+                targmod.import_scalebars_to_mmvii,
+                project_dir=p.root, bars=list(self.scalebar_store.bars), topo_dir=topo_dir,
+            )
+        self.refresh_views()
+
+    def calibrate_rig(self):
+        p = self.project
+        if not p:
+            return
+        oris = [d.name for d in mmvii_ori.list_orientations(p.root)]
+        if not oris and self.mmvii_ori is not None:
+            oris = [self.mmvii_ori.name]
+        dlg = RigCalibrationDialog(oris, p.bands, p.captures, self.mmvii_ori, self)
+        if not dlg.exec():
+            return
+        cfg = dlg.rig_config()
+        self._start_mmvii(
+            f"Calibrate Rig ({cfg.block_out_dir})",
+            rigmod.run_rig_calibration, project_dir=p.root, cfg=cfg,
+        )
+
+    def calibrate_reflectance(self):
+        p = self.project
+        if not p or not p.images:
+            QMessageBox.information(self, "Calibrate Reflectance", "Scan the images first.")
+            return
+        dlg = CalibrateReflectanceDialog(p.root, p.bands, self)
+        if not dlg.exec():
+            return
+        panel_str = dlg.panel_edit.text().strip()
+        if not panel_str:
+            QMessageBox.information(self, "Calibrate Reflectance", "Choose a reflectance panel image first.")
+            return
+        band = dlg.band_combo.currentText()
+        albedo = dlg.spin_albedo.value()
+        use_dls = dlg.cb_dls.isChecked()
+        out_root = dlg.out_dir_edit.text().strip() or "Studio-Reflectance"
+        targets = [im.path for im in p.images if im.enabled and (not p.bands or im.band == band)]
+        if not targets:
+            QMessageBox.information(self, "Calibrate Reflectance", f"No enabled images found for band {band!r}.")
+            return
+        try:
+            cal = reflmod.calibrate_panel_factor(Path(panel_str), albedo, band=band)
+        except Exception as e:
+            QMessageBox.critical(self, "Calibrate Reflectance", str(e))
+            return
+
+        out_dir = p.root / out_root / band
+        pdlg = QProgressDialog(f"Calibrating {band} reflectance…", "Cancel", 0, len(targets), self)
+        pdlg.setWindowModality(Qt.WindowModality.WindowModal)
+        pdlg.setMinimumDuration(200)
+
+        def progress(i, n, name):
+            pdlg.setMaximum(n)
+            pdlg.setValue(i)
+            pdlg.setLabelText(f"Calibrating {name} ({i + 1}/{n})")
+            QApplication.processEvents()
+            return not pdlg.wasCanceled()
+
+        written, errors = reflmod.calibrate_band_images(
+            p.root, targets, cal, out_dir, use_sun_sensor=use_dls, progress=progress,
+        )
+        pdlg.close()
+        for e in errors[:20]:
+            self.append_log(f"  reflectance error: {e}")
+        self.append_log(
+            f"Calibrated {len(written)} {band} image(s) -> {out_dir} "
+            f"(albedo={cal.known_albedo:.4f}, factor={cal.scale_factor:.5g}, DLS={'on' if use_dls else 'off'})"
+        )
 
     def _mmvii_failed(self, message):
         self.jobs_pane.finish_job(self._native_job_id, "Failed", message)
@@ -1442,11 +1627,21 @@ class MainWindow(QMainWindow):
                 mr.error_px = ms_markers[mr.name].error_px
         self.reference_pane.set_cameras(cam_ref_rows)
         self.reference_pane.set_markers(gcp_rows)
+        gcp_xyz = {n: (x, y, z) for n, x, y, z in self._project_gcps}
+        sb_evals = targmod.evaluate_scalebars(
+            self.scalebar_store.bars, self.mmvii_ori, self.marker_store, gcp_coords=gcp_xyz,
+        )
         sb_rows = [
-            ScaleBarRefRow(b.label, b.distance, b.estimated,
-                           None if b.error is None else b.error * 1000.0)
-            for b in (self.ms_result.scalebars if self.ms_result else [])
+            ScaleBarRefRow(ev.scale_bar.label, ev.scale_bar.distance_m, ev.estimated_m, ev.error_mm)
+            for ev in sb_evals
         ]
+        seen_sb = {r.label for r in sb_rows}
+        for b in (self.ms_result.scalebars if self.ms_result else []):
+            if b.label not in seen_sb:
+                sb_rows.append(ScaleBarRefRow(
+                    b.label, b.distance, b.estimated,
+                    None if b.error is None else b.error * 1000.0,
+                ))
         self.reference_pane.set_scalebars(sb_rows)
         self.photos_pane.set_photos(p.root, photo_items)
         self.workspace_pane.set_data(
