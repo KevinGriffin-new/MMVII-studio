@@ -19,6 +19,8 @@ FAKE = Path(__file__).with_name("fake_mmvii.py")
 def isolated_settings(tmp_path, monkeypatch):
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     monkeypatch.setattr(mmvii, "_settings", lambda: settings)
+    monkeypatch.setattr(mmvii, "_BUNDLED_BIN", tmp_path / "no-bundled-mmvii")
+    monkeypatch.setattr(mmvii, "_common_candidates", lambda **kw: [])
     monkeypatch.delenv("MMVII_BIN", raising=False)
     return settings
 
