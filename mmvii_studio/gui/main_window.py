@@ -17,6 +17,7 @@ from .. import compare as cmpmod
 from .. import gcp as gcpmod
 from .. import geodata
 from .. import lens as lensmod
+from .. import markers
 from .. import metashape as ms
 from .. import mmvii
 from .. import mmvii_ori
@@ -31,6 +32,7 @@ from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
 from .mmvii_dialog import ExecutableDialog, MMVIIWorker
 from .ortho_dialog import OrthoDialog
+from .photo_view import MarkerOverlay, PhotoView
 from .photos_dock import PhotosPane
 from .ppk_dialog import PPKDialog
 from .products_view import ProductsView
@@ -123,9 +125,15 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(w, "Metashape")
         self.products_view = ProductsView()
         self.tabs.addTab(self.products_view, "Products")
+        self.photo_view = PhotoView()
+        self.photo_view.markerPinned.connect(self._on_marker_pinned)
+        self.photo_view.markerRemoved.connect(self._on_marker_removed)
+        self.photo_view.writeMesImRequested.connect(self.write_mesim_xml)
+        self.tabs.addTab(self.photo_view, "Photo")
         self.qc_view = QCView()
         self.tabs.addTab(self.qc_view, "QC")
         self._project_gcps: list[tuple[str, float, float, float]] = []
+        self.marker_store = markers.MarkerStore()
         self.ms_products: ms.ProductsResult | None = None
         self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
@@ -148,6 +156,7 @@ class MainWindow(QMainWindow):
         self.workspace_pane.addPhotosRequested.connect(self.scan_images)
         self.workspace_pane.addMarkerRequested.connect(self.import_gcps)
         self.workspace_pane.imageSelected.connect(self.select_image)
+        self.workspace_pane.imageActivated.connect(self.open_photo)
         self.workspace_pane.mmviiOriActivated.connect(self.set_mmvii_orientation)
         self.workspace_pane.productActivated.connect(self._open_product)
         self.workspace_dock = self._dock("Workspace", self.workspace_pane, Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -158,6 +167,7 @@ class MainWindow(QMainWindow):
         self.reference_pane.convertCRSRequested.connect(self.choose_crs)
         self.reference_pane.optimizeRequested.connect(self.metashape_align)
         self.reference_pane.imageSelected.connect(self._on_ref_image_selected)
+        self.reference_pane.imageActivated.connect(self.open_photo)
         self.reference_pane.markerRoleChanged.connect(self._on_marker_role_changed)
         self.reference_pane.filterPhotosByMarkerRequested.connect(self._filter_photos_by_marker)
         self.reference_dock = self._dock("Reference", self.reference_pane, Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -175,6 +185,7 @@ class MainWindow(QMainWindow):
         # Bottom docks (tabified): Photos + Console (MMVII log) + Jobs
         self.photos_pane = PhotosPane(self)
         self.photos_pane.imageSelected.connect(self.select_image)
+        self.photos_pane.imageActivated.connect(self.open_photo)
         self.photos_dock = self._dock("Photos", self.photos_pane, Qt.DockWidgetArea.BottomDockWidgetArea)
 
         self.log = QPlainTextEdit()
@@ -222,6 +233,9 @@ class MainWindow(QMainWindow):
         exp = m.addMenu("&Export")
         self.act_native_export_calib = self._action(exp, "MMVII &calibration (Metashape XML)…",
                                                     self.export_mmvii_calibration)
+        self.act_write_mesim = self._action(exp, "Marker observations (MMVII &MesIm XML)…", self.write_mesim_xml)
+        self.act_export_mesim_mmvii = self._action(exp, "Marker observations (MMVII &ImportMesImGCP)…",
+                                                   self.export_mesim_mmvii)
         m.addSeparator()
         self.act_crs = self._action(m, "Coordinate &system…", self.choose_crs)
         m.addSeparator()
@@ -264,6 +278,21 @@ class MainWindow(QMainWindow):
         self.photo_menu = self.menuBar().addMenu("&Photo")
         self.act_next_photo = self._action(self.photo_menu, "Open &Next Photo", self._step_photo_next, "PgDown")
         self.act_prev_photo = self._action(self.photo_menu, "Open &Previous Photo", self._step_photo_prev, "PgUp")
+        self.act_next_marker = self._action(self.photo_menu, "Go to Next &Marker",
+                                            lambda: self.photo_view.step_marker(1), "Tab")
+        self.act_prev_marker = self._action(self.photo_menu, "Go to Previous Marker",
+                                            lambda: self.photo_view.step_marker(-1), "Shift+Tab")
+        self.photo_menu.addSeparator()
+        p_show = self.photo_menu.addMenu("Show/Hide &Items")
+        for label, cb in (("Show Markers", self.photo_view.cb_markers),
+                          ("Show Labels", self.photo_view.cb_labels),
+                          ("Show Marker Residuals", self.photo_view.cb_residuals)):
+            a = QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(cb.isChecked())
+            a.toggled.connect(cb.setChecked)
+            cb.toggled.connect(a.setChecked)
+            p_show.addAction(a)
 
         # 7. Ortho
         m = self.menuBar().addMenu("&Ortho")
@@ -277,6 +306,8 @@ class MainWindow(QMainWindow):
         mmvii_menu.addSeparator()
         self.act_native_load_ori = self._action(mmvii_menu, "&Load orientation…", self.load_mmvii_orientation)
         mmvii_menu.addAction(self.act_native_export_calib)
+        mmvii_menu.addAction(self.act_write_mesim)
+        mmvii_menu.addAction(self.act_export_mesim_mmvii)
         mmvii_menu.addSeparator()
         mmvii_menu.addAction(self.act_native_cancel)
 
@@ -309,7 +340,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_ortho)
         tb.addSeparator()
         for label, widget in (("Map", self.map_view), ("Model (3D)", self.scene_view),
-                              ("Ortho / Products", self.products_view),
+                              ("Photo", self.photo_view), ("Ortho / Products", self.products_view),
                               ("Lenses", self.lens_view), ("QC", self.qc_view)):
             a = QAction(label, self)
             a.triggered.connect(lambda _checked=False, w=widget: self.tabs.setCurrentWidget(w))
@@ -350,6 +381,9 @@ class MainWindow(QMainWindow):
         self.act_native_export_calib.setEnabled(
             self.mmvii_ori is not None and bool(self.mmvii_ori.calibrations) and not native
         )
+        has_obs = has and bool(self.marker_store.all_observations())
+        self.act_write_mesim.setEnabled(has_obs and not native)
+        self.act_export_mesim_mmvii.setEnabled(has_obs and not native)
         running = self.ms_running or native
         self.act_ms_align.setEnabled(has and not running and ms.find_metashape() is not None)
         self.act_ms_cancel.setEnabled(self.ms_running)
@@ -378,6 +412,7 @@ class MainWindow(QMainWindow):
             return
         self.project = Project.open(root)
         self.mmvii_ori = None
+        self.marker_store = markers.MarkerStore.load(self.project.root)
         recent = [str(root)] + [p for p in self.settings.value("recent", [], type=list) if p != str(root)]
         self.settings.setValue("recent", recent[:10])
         self._fill_recent()
@@ -498,7 +533,7 @@ class MainWindow(QMainWindow):
             self.append_log(result.summary())
             QMessageBox.information(self, "MMVII diagnostics", result.summary())
         else:
-            self.append_log("MMVII GCP import succeeded. Timings and logs: Studio-MMVII/jobs/")
+            self.append_log(f"MMVII {self.native_purpose} succeeded. Timings and logs: Studio-MMVII/jobs/")
             self.refresh_all()
 
     def _mmvii_failed(self, message):
@@ -1004,16 +1039,97 @@ class MainWindow(QMainWindow):
             georeferenced=bool(gps or scene_gcps),
         )
 
+        # Sync marker list & open photo overlays
+        marker_names = sorted({n for n, *_ in self._project_gcps} | set(self.marker_store.markers()))
+        self.photo_view.set_markers_list(marker_names)
+        if self.photo_view.image_path:
+            self.photo_view.update_overlays(self._overlays_for_photo(self.photo_view.image_path))
+
         n_gcp = len(map_gcps)
         ori_tag = f"  |  MMVII Ori: {self.mmvii_ori.name} ({len(self.mmvii_ori.poses)})" if self.mmvii_ori else ""
         self.status_label.setText(f"{p.root}  |  {crs.name}  |  {len(p.images)} images, "
                                   f"{len(p.captures)} captures  |  {n_gcp} GCPs{ori_tag}")
 
     def _marker_count_for_image(self, image_path: str) -> int:
-        return 0
+        return self.marker_store.count_for_image(image_path)
 
     def _projection_count_for_marker(self, marker_name: str) -> int:
-        return 0
+        return self.marker_store.count_for_marker(marker_name)
+
+    def _overlays_for_photo(self, rel_path: str) -> list[MarkerOverlay]:
+        """Combine saved 2D marker pins with predicted 3D->2D reprojections for rel_path."""
+        saved = self.marker_store.for_image(rel_path)
+        projected: dict[str, tuple[float, float]] = {}
+        key = Path(rel_path).name
+        if self.mmvii_ori is not None and self._project_gcps:
+            pose = self.mmvii_ori.pose_by_image().get(key)
+            cal = self.mmvii_ori.calibration_for(pose) if pose is not None else None
+            if pose is not None and cal is not None:
+                for name, x, y, z in self._project_gcps:
+                    u, v = mmvii_ori.project_world_points(pose, cal, np.array([x, y, z], dtype=float))
+                    if np.isfinite(u) and np.isfinite(v) and -cal.width * 0.25 <= u <= cal.width * 1.25 \
+                            and -cal.height * 0.25 <= v <= cal.height * 1.25:
+                        projected[name] = (u, v)
+        names = sorted(set(saved) | set(projected))
+        overlays = []
+        for name in names:
+            obs = saved.get(name)
+            overlays.append(MarkerOverlay(
+                name=name,
+                pinned=(obs.u, obs.v) if obs is not None else None,
+                state=obs.state if obs is not None else "pinned",
+                projected=projected.get(name),
+            ))
+        return overlays
+
+    def open_photo(self, rel_path: str, focus_marker: str | None = None):
+        if self.project is None or not rel_path:
+            return
+        full = Path(rel_path) if Path(rel_path).is_absolute() else self.project.root / rel_path
+        overlays = self._overlays_for_photo(rel_path)
+        self.photo_view.set_photo(rel_path, full, overlays, focus_marker=focus_marker)
+        self.tabs.setCurrentWidget(self.photo_view)
+        self.select_image(rel_path)
+
+    def _on_marker_pinned(self, rel_path: str, marker_name: str, u: float, v: float):
+        if self.project is None:
+            return
+        self.marker_store.set_obs(markers.MarkerObs(marker=marker_name, image=rel_path, u=u, v=v, state="pinned"))
+        self.marker_store.save(self.project.root)
+        self.append_log(f"Pinned marker {marker_name} on {Path(rel_path).name} at ({u:.2f}, {v:.2f}) px")
+        self.refresh_views()
+
+    def _on_marker_removed(self, rel_path: str, marker_name: str):
+        if self.project is None:
+            return
+        if self.marker_store.remove(rel_path, marker_name):
+            self.marker_store.save(self.project.root)
+            self.append_log(f"Removed marker {marker_name} pin from {Path(rel_path).name}")
+            self.refresh_views()
+
+    def write_mesim_xml(self, set_name: str | None = None):
+        if self.project is None or not self.marker_store.all_observations():
+            return
+        if not set_name:
+            set_name, ok = QInputDialog.getText(self, "Write MMVII MesIm XML", "Measure set name", text="StudioMarkers")
+            if not ok or not set_name.strip():
+                return
+            set_name = set_name.strip()
+        folder = self.project.root / "MMVII-PhgrProj" / "PointsMeasure" / set_name
+        written = markers.write_mesim_xml(folder, self.marker_store)
+        self.append_log(f"Wrote {len(written)} MMVII MesIm XML file(s) → {folder}")
+
+    def export_mesim_mmvii(self, set_name: str | None = None):
+        if self.project is None or not self.marker_store.all_observations():
+            return
+        if not set_name:
+            set_name, ok = QInputDialog.getText(self, "Export via MMVII ImportMesImGCP", "Measure set name",
+                                                text="StudioMarkers")
+            if not ok or not set_name.strip():
+                return
+            set_name = set_name.strip()
+        self._start_mmvii("Marker export", markers.export_with_mmvii,
+                          root=self.project.root, out_set=set_name, store=self.marker_store)
 
     def _add_chunk(self):
         self.workspace_pane.add_chunk()
@@ -1048,9 +1164,14 @@ class MainWindow(QMainWindow):
                 u, v = mmvii_ori.project_world_points(pose, cal, xyz)
                 if np.isfinite(u) and np.isfinite(v) and 0 <= u < cal.width and 0 <= v < cal.height:
                     matching.add(by_name.get(pose.image_key, pose.image))
+        for obs in self.marker_store.for_marker(marker_name):
+            matching.add(obs.image)
         if matching:
             self.photos_pane.set_filter(matching, f"Marker {marker_name}")
             self.photos_dock.raise_()
+            idx = self.photo_view.marker_combo.findText(marker_name)
+            if idx >= 0:
+                self.photo_view.marker_combo.setCurrentIndex(idx)
         else:
             self.append_log(f"Filter Photos by Marker '{marker_name}': no aligned cameras project this marker.")
 
@@ -1064,10 +1185,14 @@ class MainWindow(QMainWindow):
         paths = self.photos_pane.visible_paths()
         if not paths:
             return
-        cur = self.reference_pane.selected_image_path()
+        cur = self.photo_view.image_path if self.tabs.currentWidget() is self.photo_view \
+            else self.reference_pane.selected_image_path()
         idx = paths.index(cur) if cur in paths else -1
         nxt = paths[(idx + delta) % len(paths)]
-        self.select_image(nxt)
+        if self.tabs.currentWidget() is self.photo_view:
+            self.open_photo(nxt, focus_marker=self.photo_view.active_marker() or None)
+        else:
+            self.select_image(nxt)
 
     def _update_scene(self, gps, pos, crs, scene_gcps):
         note = ""
