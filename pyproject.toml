@@ -29,6 +29,7 @@ raw = ["rawpy>=0.19"]
 
 [project.scripts]
 mmvii-studio = "mmvii_studio.__main__:main"
+mmvii-studio-mcp = "mmvii_studio.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["mmvii_studio*"]

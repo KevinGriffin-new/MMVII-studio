@@ -28,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mmvii", metavar="PATH", help="Path to an MMVII executable (or MMVII folder) for this session.")
     p.add_argument("--doctor", action="store_true",
                    help="Print detected MMVII, RTKLIB, Metashape, and PROJ status and exit.")
+    p.add_argument("--mcp", action="store_true",
+                   help="Run the headless Model Context Protocol (MCP) server over stdio.")
     p.add_argument("--bundle-mmvii", metavar="SOURCE",
                    help="Copy MMVII binary and resource folders from SOURCE into Studio's bundled slot and exit.")
     return p
@@ -61,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import env_discovery
         print(env_discovery.check_environment().summary())
         return 0
+
+    if args.mcp:
+        from . import mcp_server
+        return mcp_server.main()
 
     from PySide6.QtWidgets import QApplication
     from .gui.main_window import MainWindow

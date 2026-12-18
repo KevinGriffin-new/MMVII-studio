@@ -137,6 +137,7 @@ def render_formula(
         '           "mmvii-studio==#{version}"',
         "",
         '    bin.install_symlink libexec/"bin/mmvii-studio"',
+        '    bin.install_symlink libexec/"bin/mmvii-studio-mcp" if (libexec/"bin/mmvii-studio-mcp").exist?',
         "  end",
         "",
         "  def caveats",

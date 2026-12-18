@@ -427,6 +427,33 @@ After changing Studio's code, `briefcase update windows` (or `build -u`) refresh
 before packaging. The same configuration also builds a macOS `.dmg` or a Linux package with
 `briefcase package macOS` / `linux` on those systems.
 
+## MCP Server (AI / Agent Integration)
+
+MMVII Studio includes a zero-dependency headless **Model Context Protocol (MCP)** stdio server
+(`mmvii-studio --mcp` or `mmvii-studio-mcp`) so AI assistants (Antigravity, Claude Desktop,
+Claude Code, Cursor, etc.) can drive photogrammetry workflows directly without launching Qt:
+
+- **Tools:** `studio_doctor`, `project_inspect`, `analyze_image_quality`, `inspect_orientation`,
+  `compare_orientations`, `clean_tiepoints`, `evaluate_scalebars`, `estimate_rig_extrinsics`,
+  `calibrate_reflectance`, `evaluate_band_math`, `start_mmvii_job` (sync or async with
+  `job_status` / `job_cancel`), and `run_benchmarks`.
+- **Resources & prompts:** `mmvii-studio://doctor`, `mmvii-studio://spectral-indices`,
+  `mmvii-studio://rig-presets`, `mmvii-studio://benchmarks/presets`, plus `photogrammetry_qc_audit`
+  and `multispectral_reflectance_pipeline` prompt templates.
+
+Add it to your MCP client config (using the Homebrew-installed binary or your `.venv`):
+
+```json
+{
+  "mcpServers": {
+    "mmvii-studio": {
+      "command": "mmvii-studio",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
 ## Tests & Performance Benchmarks
 
 ```bash
