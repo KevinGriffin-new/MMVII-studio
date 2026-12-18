@@ -7,12 +7,24 @@ from pathlib import Path
 import sys
 
 
+from importlib import metadata as _metadata
+
+
+def _package_version() -> str:
+    try:
+        return _metadata.version("mmvii-studio")
+    except _metadata.PackageNotFoundError:
+        from . import __version__
+        return __version__
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mmvii-studio",
         description="MMVII Studio — desktop photogrammetry front end for IGN MMVII.",
     )
     p.add_argument("project", nargs="?", help="Optional project folder containing images to open on startup.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
     p.add_argument("--mmvii", metavar="PATH", help="Path to an MMVII executable (or MMVII folder) for this session.")
     p.add_argument("--doctor", action="store_true",
                    help="Print detected MMVII, RTKLIB, Metashape, and PROJ status and exit.")

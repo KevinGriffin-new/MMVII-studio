@@ -1,0 +1,146 @@
+"""Tests for Homebrew release wheelhouse packaging, formula generation, and CLI --version."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from mmvii_studio import __main__ as studio_main
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_homebrew_formula as hb  # noqa: E402
+import package_wheelhouse as pw  # noqa: E402
+
+
+def test_cli_version_flag(capsys):
+    with pytest.raises(SystemExit) as exc:
+        studio_main.main(["--version"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "mmvii-studio" in out
+    assert pw.read_pyproject_version(ROOT) in out
+
+
+def test_version_normalization():
+    assert pw.normalize_version("v0.1.0") == "0.1.0"
+    assert pw.normalize_version("V1.2.3rc1") == "1.2.3rc1"
+    assert pw.normalize_version("0.2.0.post1") == "0.2.0.post1"
+    for bad in ("", "v", "not-a-version", "0.1.0; rm -rf /"):
+        with pytest.raises(ValueError):
+            pw.normalize_version(bad)
+
+
+def test_package_wheelhouse_no_deps_and_formula_generation(tmp_path):
+    dist = tmp_path / "dist"
+    orig_pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+    # Package a stamped version without dirtying the repo
+    tar_path, digest = pw.package_wheelhouse(
+        repo_root=ROOT,
+        out_dir=dist,
+        version="v0.2.0rc1",
+        platform_tag="macos-arm64",
+        no_deps=True,
+    )
+    assert (ROOT / "pyproject.toml").read_text(encoding="utf-8") == orig_pyproject
+    assert tar_path.name == "mmvii-studio-0.2.0rc1-macos-arm64.tar.gz"
+    assert (dist / f"{tar_path.name}.sha256").read_text(encoding="utf-8").startswith(digest)
+
+    with tarfile.open(tar_path, "r:gz") as tf:
+        names = tf.getnames()
+        assert "mmvii-studio-0.2.0rc1/MANIFEST.json" in names
+        assert "mmvii-studio-0.2.0rc1/LICENSE.md" in names
+        assert any(
+            n.startswith("mmvii-studio-0.2.0rc1/wheels/mmvii_studio-0.2.0rc1-") and n.endswith(".whl")
+            for n in names
+        )
+        manifest = json.loads(tf.extractfile("mmvii-studio-0.2.0rc1/MANIFEST.json").read().decode("utf-8"))
+        assert manifest["version"] == "0.2.0rc1"
+        assert manifest["platform"] == "macos-arm64"
+
+    # Also drop a synthetic linux-x86_64 tarball to exercise multi-platform formula blocks
+    lin_tar = dist / "mmvii-studio-0.2.0rc1-linux-x86_64.tar.gz"
+    shutil.copy2(tar_path, lin_tar)
+
+    rb_release = tmp_path / "release" / "mmvii-studio.rb"
+    sums_path = tmp_path / "release" / "SHA256SUMS.txt"
+    rc = hb.main([
+        "--version", "v0.2.0rc1",
+        "--repo", "KevinGriffin-new/MMVII-studio",
+        "--from-dist-dir", str(dist),
+        "--url-mode", "release",
+        "--out", str(rb_release),
+        "--sha256sums-out", str(sums_path),
+    ])
+    assert rc == 0
+    rb_text = rb_release.read_text(encoding="utf-8")
+    assert "class MmviiStudio < Formula" in rb_text
+    assert 'version "0.2.0rc1"' in rb_text
+    assert 'license "CECILL-B"' in rb_text
+    assert "on_macos do" in rb_text and "on_arm do" in rb_text
+    assert "on_linux do" in rb_text and "on_intel do" in rb_text
+    assert "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.2.0rc1/mmvii-studio-0.2.0rc1-macos-arm64.tar.gz" in rb_text
+    assert "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.2.0rc1/mmvii-studio-0.2.0rc1-linux-x86_64.tar.gz" in rb_text
+    assert digest in rb_text
+    assert 'depends_on "python@3.12"' in rb_text
+    assert '"--no-index"' in rb_text
+    assert 'mmvii-studio --doctor' in rb_text
+
+    sums_lines = sums_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(sums_lines) == 2
+    assert all(digest in ln for ln in sums_lines)
+
+    # Local smoke-test mode uses file:// URIs
+    rb_local = tmp_path / "smoke" / "mmvii-studio.rb"
+    rc2 = hb.main([
+        "--version", "0.2.0rc1",
+        "--from-dist-dir", str(dist),
+        "--url-mode", "local",
+        "--out", str(rb_local),
+    ])
+    assert rc2 == 0
+    assert "file://" in rb_local.read_text(encoding="utf-8")
+
+    # Validate Ruby syntax whenever ruby is installed on the host/CI runner
+    if shutil.which("ruby"):
+        for f in (rb_release, rb_local):
+            proc = subprocess.run(["ruby", "-c", str(f)], capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr
+
+
+def test_formula_validation_errors():
+    with pytest.raises(ValueError):
+        hb.render_formula(version="0.1.0", artifacts=[])
+    with pytest.raises(ValueError):
+        hb.render_formula(
+            version="0.1.0",
+            artifacts=[hb.PlatformArtifact("macos-arm64", "https://example.com/a.tar.gz", "bad-sha")],
+        )
+    with pytest.raises(ValueError):
+        hb.render_formula(
+            version="0.1.0",
+            artifacts=[hb.PlatformArtifact("solaris-sparc", "https://example.com/a.tar.gz", "0" * 64)],
+        )
+
+
+def test_release_workflow_exists_and_wires_homebrew():
+    wf = ROOT / ".github" / "workflows" / "release.yml"
+    assert wf.is_file()
+    text = wf.read_text(encoding="utf-8")
+    for required in (
+        "package_wheelhouse.py",
+        "build_homebrew_formula.py",
+        "brew install local/mmvii/mmvii-studio",
+        "brew test local/mmvii/mmvii-studio",
+        "mmvii-studio.rb",
+        "SHA256SUMS.txt",
+        "macos-14",
+    ):
+        assert required in text

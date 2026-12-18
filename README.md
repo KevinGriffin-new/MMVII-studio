@@ -343,7 +343,32 @@ splitting described above does not apply to BRAW.
 - **GCP files.** MMVII splits fields on spaces and commas, so empty CSV fields would shift
   columns. Studio writes a clean `GCP-<set>.txt` file and imports that instead.
 
-## Installer
+## Installer & Homebrew Releases
+
+### Homebrew (macOS Apple Silicon & Linux x86_64)
+
+Tagged releases (`v*`) and manual runs of `.github/workflows/release.yml` build self-contained
+offline wheelhouse tarballs (`mmvii-studio-<ver>-macos-arm64.tar.gz`,
+`mmvii-studio-<ver>-linux-x86_64.tar.gz`), verify a live `brew install` and `brew test` on
+`macos-14`, and publish a Homebrew formula (`mmvii-studio.rb`) plus `SHA256SUMS.txt` as
+GitHub Release and Actions artifacts.
+
+Once a release tag (e.g. `v0.1.0`) is published:
+
+```bash
+brew tap KevinGriffin-new/mmvii-studio https://github.com/KevinGriffin-new/MMVII-studio
+brew install mmvii-studio
+mmvii-studio --doctor
+mmvii-studio [project-folder]
+```
+
+To build a dry-run Homebrew release bundle without publishing a GitHub Release, trigger
+*Actions ▸ Release & Homebrew Formula ▸ Run workflow* (leaving `publish_release` unchecked)
+and download `homebrew-release-v<ver>`. You can also optionally set repository secrets
+`HOMEBREW_TAP_REPO` (e.g. `KevinGriffin-new/homebrew-tap`) and `HOMEBREW_TAP_TOKEN` so tagged
+releases automatically push `Formula/mmvii-studio.rb` to a dedicated tap repository.
+
+### Standalone native installer (Briefcase)
 
 A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
 [Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in
