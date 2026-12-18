@@ -23,8 +23,11 @@ from .. import markers
 from .. import metashape as ms
 from .. import mmvii
 from .. import mmvii_ori
+from .. import mmvii_sfm
 from .. import ortho as orthomod
 from .. import ppk
+from .. import quality as qualmod
+from .. import tiepoints as tpmod
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from ..raw import bayer_camera, extract_bayer_planes, read_raw_info
 from .crs_widget import CRSEdit
@@ -42,6 +45,8 @@ from .products_view import ProductsView
 from .qc_view import QCView
 from .reference_dock import CameraRefRow, MarkerRefRow, ReferencePane, ScaleBarRefRow
 from .scene_view import SceneCamera, SceneView
+from .sfm_dialogs import (AnalyzeQualityDialog, CleanTiePointsDialog,
+                          NativeAlignDialog, OptimizeCamerasDialog)
 from .workspace_dock import WorkspacePane
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
@@ -168,7 +173,7 @@ class MainWindow(QMainWindow):
         self.reference_pane.importReferenceRequested.connect(self.import_gcps)
         self.reference_pane.importPPKRequested.connect(self.import_ppk)
         self.reference_pane.convertCRSRequested.connect(self.choose_crs)
-        self.reference_pane.optimizeRequested.connect(self.metashape_align)
+        self.reference_pane.optimizeRequested.connect(self.optimize_cameras)
         self.reference_pane.imageSelected.connect(self._on_ref_image_selected)
         self.reference_pane.imageActivated.connect(self.open_photo)
         self.reference_pane.markerRoleChanged.connect(self._on_marker_role_changed)
@@ -269,7 +274,9 @@ class MainWindow(QMainWindow):
         # 4. Workflow
         m = self.menuBar().addMenu("&Workflow")
         self._action(m, "Add / &Scan Folder…", self.scan_images)
+        self.act_analyze_quality = self._action(m, "Analyze Image &Quality…", self.analyze_image_quality)
         m.addSeparator()
+        self.act_native_align = self._action(m, "Align Photos (&Native MMVII)…", self.native_align_photos)
         self.act_ms_align = self._action(m, "&Align Photos (Metashape reference)…", self.metashape_align)
         self.act_ms_products = self._action(m, "Build &Products (dense cloud, DEM, orthomosaic)…",
                                             self.metashape_products)
@@ -315,10 +322,20 @@ class MainWindow(QMainWindow):
 
         # 8. Tools (MMVII native + Metashape reference + Calibration)
         m = self.menuBar().addMenu("&Tools")
+        tp_menu = m.addMenu("&Tie Points")
+        self.act_import_tiepoints = self._action(tp_menu, "&Import NIXY Tie Points…", self.import_nixy_tiepoints)
+        self.act_clean_tiepoints = self._action(tp_menu, "&Clean Tie Points…", self.clean_tiepoints)
+
+        self.act_optimize_cameras = self._action(m, "&Optimize Cameras (MMVII OriBundleAdj)…", self.optimize_cameras)
+        m.addAction(self.act_analyze_quality)
+        m.addSeparator()
+
         mmvii_menu = m.addMenu("&MMVII")
         self.act_native_exe = self._action(mmvii_menu, "&Executable…", self.choose_mmvii)
         self.act_native_probe = self._action(mmvii_menu, "&Diagnostics (offline)…", self.diagnose_mmvii)
         mmvii_menu.addSeparator()
+        mmvii_menu.addAction(self.act_native_align)
+        mmvii_menu.addAction(self.act_optimize_cameras)
         self.act_native_load_ori = self._action(mmvii_menu, "&Load orientation…", self.load_mmvii_orientation)
         mmvii_menu.addAction(self.act_native_export_calib)
         mmvii_menu.addAction(self.act_write_mesim)
@@ -393,10 +410,15 @@ class MainWindow(QMainWindow):
     def _update_actions(self):
         has = self.project is not None
         native = self.native_worker is not None
-        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori):
+        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori,
+                  self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align):
             a.setEnabled(has and not native)
         self.act_raw.setEnabled(has and not native and any(im.is_raw for im in self.project.images))
         self.act_braw.setEnabled(has and not native)
+        has_tp_sets = has and bool(tpmod.list_tiepoint_sets(self.project.root))
+        self.act_clean_tiepoints.setEnabled(has_tp_sets and self.mmvii_ori is not None and not native)
+        has_oris = has and bool(mmvii_ori.list_orientations(self.project.root))
+        self.act_optimize_cameras.setEnabled((has_oris or self.mmvii_ori is not None) and not native)
         self.act_open.setEnabled(not native)
         self.recent_menu.setEnabled(not native and not self.recent_menu.isEmpty())
         self.act_native_exe.setEnabled(not native)
@@ -724,9 +746,215 @@ class MainWindow(QMainWindow):
         if isinstance(result, mmvii.CapabilityReport):
             self.append_log(result.summary())
             QMessageBox.information(self, "MMVII diagnostics", result.summary())
+        elif isinstance(result, mmvii_sfm.PipelineResult):
+            self.append_log(f"MMVII {self.native_purpose} succeeded ({len(result.steps)} step(s)). "
+                            "Timings and logs: Studio-MMVII/jobs/")
+            if result.orientation is not None:
+                self.mmvii_ori = result.orientation
+                self.append_log(f"Loaded MMVII orientation {result.orientation.name}: "
+                                f"{len(result.orientation.poses)} poses, "
+                                f"{len(result.orientation.calibrations)} calibration(s)")
+            self.refresh_all()
         else:
             self.append_log(f"MMVII {self.native_purpose} succeeded. Timings and logs: Studio-MMVII/jobs/")
             self.refresh_all()
+
+    def _default_image_pattern(self) -> str:
+        p = self.project
+        if not p or not p.images:
+            return r".*\.(jpg|jpeg|tif|tiff|png)$"
+        band = self.band_filter.currentText()
+        imgs = [im for im in p.images if im.enabled and (band in (ALL_BANDS, "") or im.band == band)]
+        if not imgs:
+            imgs = p.images
+        suffixes = sorted({Path(im.path).suffix.lstrip(".") for im in imgs if Path(im.path).suffix})
+        if len(suffixes) == 1:
+            return rf".*\.{suffixes[0]}$"
+        return r".*\.(" + "|".join(suffixes) + ")$" if suffixes else r".*"
+
+    def analyze_image_quality(self):
+        p = self.project
+        if not p or not p.images:
+            QMessageBox.information(self, "Analyze Image Quality", "Scan the images first.")
+            return
+        band = self.band_filter.currentText()
+        targets = [im for im in p.images if band in (ALL_BANDS, "") or im.band == band]
+        dlg = QProgressDialog("Analyzing image sharpness…", "Cancel", 0, len(targets), self)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(200)
+
+        def progress(i, n, name):
+            dlg.setMaximum(n)
+            dlg.setValue(i)
+            dlg.setLabelText(f"Analyzing {name} ({i + 1}/{n})")
+            QApplication.processEvents()
+            return not dlg.wasCanceled()
+
+        results, errors = qualmod.analyze_images(p.root, [im.path for im in targets], progress)
+        dlg.close()
+        for e in errors[:20]:
+            self.append_log(f"  quality error: {e}")
+        if not results:
+            return
+
+        for im in p.images:
+            if im.path in results:
+                im.quality = results[im.path].score
+        qualmod.save_quality_report(p.root, results)
+
+        qdlg = AnalyzeQualityDialog(results, self)
+        if qdlg.exec() and qdlg.disable_below_threshold:
+            thr = qdlg.threshold()
+            disabled = 0
+            for im in targets:
+                if im.quality is not None and im.quality < thr:
+                    im.enabled = False
+                    disabled += 1
+            self.append_log(f"Image quality analyzed ({len(results)} images); disabled {disabled} photo(s) < {thr:.2f}")
+        else:
+            self.append_log(f"Image quality analyzed for {len(results)} images.")
+        p.save()
+        self.refresh_views()
+
+    def import_nixy_tiepoints(self):
+        p = self.project
+        if not p:
+            return
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Import NIXY tie-point file", str(p.root),
+            "Tie-point files (*.nixy *.txt *.mes *.csv);;All files (*)",
+        )
+        if not path_str:
+            return
+        src = Path(path_str)
+        name, ok = QInputDialog.getText(self, "Tie-point set name",
+                                        "Name for this tie-point set:", text=src.stem)
+        if not ok or not name.strip():
+            return
+        try:
+            tp_set = tpmod.read_nixy(src, name=name.strip())
+            tpmod.save_tiepoints(p.root, tp_set)
+        except Exception as e:
+            QMessageBox.critical(self, "Import Tie Points", str(e))
+            return
+        self.append_log(f"Imported {len(tp_set.tracks)} tie-point tracks ({tp_set.observation_count} obs) "
+                        f"into Studio-TiePoints/{tp_set.name}")
+        self._update_actions()
+        if mmvii.find_mmvii() is not None and QMessageBox.question(
+            self, "Import into MMVII",
+            f"Run MMVII ImportTiePMul now to write MMVII-PhgrProj/MulTieP/{tp_set.name}?",
+        ) == QMessageBox.StandardButton.Yes:
+            self._start_mmvii("ImportTiePMul", tpmod.import_to_mmvii,
+                              project_dir=p.root, tp_set=tp_set, out_set=tp_set.name)
+
+    def clean_tiepoints(self):
+        p = self.project
+        if not p or self.mmvii_ori is None:
+            QMessageBox.information(self, "Clean Tie Points",
+                                    "Load an MMVII orientation and have a Studio tie-point set first.")
+            return
+        sets = tpmod.list_tiepoint_sets(p.root)
+        if not sets:
+            QMessageBox.information(self, "Clean Tie Points",
+                                    "No Studio tie-point sets found. Import or match tie points first.")
+            return
+        chosen = sets[0]
+        if len(sets) > 1:
+            chosen, ok = QInputDialog.getItem(self, "Clean Tie Points", "Choose tie-point set:", sets, 0, False)
+            if not ok:
+                return
+        tp_set = tpmod.load_tiepoints(p.root, chosen)
+        dlg = CleanTiePointsDialog(tp_set, self.mmvii_ori, self)
+        if not dlg.exec():
+            return
+        cleaned, summary = dlg.cleaned_result()
+        tpmod.save_tiepoints(p.root, cleaned)
+        self.append_log(
+            f"Cleaned tie points '{tp_set.name}' -> '{cleaned.name}': "
+            f"kept {summary.kept} / {summary.total_before} (removed {summary.removed}: "
+            f"{summary.removed_by_criterion})"
+        )
+        self._update_actions()
+        if dlg.cb_import_mmvii.isChecked() and mmvii.find_mmvii() is not None and cleaned.tracks:
+            self._start_mmvii("ImportTiePMul", tpmod.import_to_mmvii,
+                              project_dir=p.root, tp_set=cleaned, out_set=cleaned.name)
+
+    def native_align_photos(self):
+        p = self.project
+        if not p:
+            return
+        mmvii_tp = tpmod.list_mmvii_tiepoint_dirs(p.root)
+        studio_tp = tpmod.list_tiepoint_sets(p.root)
+        gcp3d = [s.name for s in p.gcp_sets()]
+        gcp2d = markers.list_mmvii_mesim_sets(p.root)
+        dlg = NativeAlignDialog(
+            p.root, self._default_image_pattern(), mmvii_tp, studio_tp, gcp3d, gcp2d, self
+        )
+        if not dlg.exec():
+            return
+
+        cfg = dlg.align_config()
+        mode = dlg.source_mode()
+        band = self.band_filter.currentText()
+        enabled_imgs = [im.path for im in p.images
+                        if im.enabled and (band in (ALL_BANDS, "") or im.band == band)]
+
+        def _pipeline(cancel=None, on_log=None):
+            if mode == "opencv_sift":
+                if on_log:
+                    on_log(f"Matching {len(enabled_imgs)} enabled images with OpenCV SIFT…\n")
+                tp_set = tpmod.match_photos_opencv(
+                    p.root, enabled_imgs, name=cfg.tiep_dir, options=dlg.match_options(),
+                    cancel=cancel,
+                    progress=lambda i, n, msg: on_log(f"  [{i}/{n}] {msg}\n") if on_log else None,
+                )
+                tpmod.import_to_mmvii(p.root, tp_set, out_set=cfg.tiep_dir, cancel=cancel, on_log=on_log)
+            elif mode == "import_nixy":
+                nixy_text = dlg.nixy_edit.text().strip()
+                if not nixy_text:
+                    raise ValueError("Choose a NIXY track file to import.")
+                tp_set = tpmod.read_nixy(Path(nixy_text), name=cfg.tiep_dir)
+                tpmod.import_to_mmvii(p.root, tp_set, out_set=cfg.tiep_dir, cancel=cancel, on_log=on_log)
+            elif mode == "existing_studio":
+                tp_set = tpmod.load_tiepoints(p.root, dlg.existing_studio.currentText())
+                tpmod.import_to_mmvii(p.root, tp_set, out_set=cfg.tiep_dir, cancel=cancel, on_log=on_log)
+            return mmvii_sfm.run_align_pipeline(p.root, cfg, cancel=cancel, on_log=on_log)
+
+        self._start_mmvii(f"Align Photos ({cfg.ori_out})", _pipeline)
+
+    def optimize_cameras(self):
+        p = self.project
+        if not p:
+            return
+        oris = [d.name for d in mmvii_ori.list_orientations(p.root)]
+        if not oris and self.mmvii_ori is not None:
+            oris = [self.mmvii_ori.name]
+        if not oris:
+            # No MMVII orientation yet: if Metashape is available, offer Align Photos
+            if ms.find_metashape() is not None:
+                self.metashape_align()
+                return
+            QMessageBox.information(
+                self, "Optimize Cameras",
+                "No MMVII orientation found in MMVII-PhgrProj/Ori/. Run Workflow ▸ Align Photos first.",
+            )
+            return
+        tiep_dirs = tpmod.list_mmvii_tiepoint_dirs(p.root)
+        gcp3d = [s.name for s in p.gcp_sets()]
+        gcp2d = markers.list_mmvii_mesim_sets(p.root)
+        dlg = OptimizeCamerasDialog(
+            oris, tiep_dirs, gcp3d, gcp2d,
+            image_pattern=self._default_image_pattern(),
+            active_ori=self.mmvii_ori.name if self.mmvii_ori else oris[0],
+            control_names=self.reference_pane.control_marker_names(),
+            check_names=self.reference_pane.check_marker_names(),
+            parent=self,
+        )
+        if not dlg.exec():
+            return
+        cfg = dlg.optimize_config()
+        self._start_mmvii(f"Optimize Cameras ({cfg.out_ori})",
+                          mmvii_sfm.run_optimize_cameras, project_dir=p.root, cfg=cfg)
 
     def _mmvii_failed(self, message):
         self.jobs_pane.finish_job(self._native_job_id, "Failed", message)
@@ -1181,22 +1409,24 @@ class MainWindow(QMainWindow):
             key = Path(im.path).name
             m_pose = mmvii_by_key.get(key)
             ms_cam = ms_by_key.get(key)
-            est_xyz, ypr, err_m, qual, aligned, stag = None, None, None, None, False, ""
+            est_xyz, ypr, err_m, qual, aligned, stag = None, None, None, im.quality, False, ""
             if m_pose is not None:
                 est_xyz, ypr, aligned, stag = m_pose.center, m_pose.ypr, True, "MMVII"
                 aligned_keys.add(key)
             elif ms_cam is not None and ms_cam.aligned:
-                est_xyz, ypr, err_m, qual, aligned, stag = (
-                    ms_cam.est, ms_cam.ypr, ms_cam.gps_error, ms_cam.quality, True, "Metashape"
+                est_xyz, ypr, err_m, aligned, stag = (
+                    ms_cam.est, ms_cam.ypr, ms_cam.gps_error, True, "Metashape"
                 )
+                if qual is None:
+                    qual = ms_cam.quality
                 aligned_keys.add(key)
-            elif ms_cam is not None:
+            elif ms_cam is not None and qual is None:
                 qual = ms_cam.quality
             cam_ref_rows.append(CameraRefRow(
                 path=im.path, name=key, band=im.band, lon=im.lon, lat=im.lat, alt=im.alt,
                 src_x=pos.get(im.path, (None, None))[0], src_y=pos.get(im.path, (None, None))[1],
                 focal_mm=im.focal_mm, datetime=im.datetime or "", est_xyz=est_xyz, ypr=ypr,
-                err_m=err_m, quality=qual, aligned=aligned, source_tag=stag,
+                err_m=err_m, quality=qual, enabled=im.enabled, aligned=aligned, source_tag=stag,
             ))
             photo_items.append({"path": im.path, "band": im.band, "aligned": aligned,
                                 "markers": self._marker_count_for_image(im.path)})

@@ -47,6 +47,7 @@ class CameraRefRow:
     ypr: tuple[float, float, float] | None = None
     err_m: float | None = None
     quality: float | None = None
+    enabled: bool = True
     aligned: bool = False
     source_tag: str = ""  # "MMVII", "Metashape", or ""
 
@@ -130,7 +131,7 @@ class ReferencePane(QWidget):
 
         # Cameras table (exposed as images_table for compatibility)
         self.images_table = _make_table(
-            ["Image", "Band", "Lon", "Lat", "Alt (m)", "X", "Y", "Focal (mm)", "Time"]
+            ["Image", "Band", "Enabled", "Quality", "Lon", "Lat", "Alt (m)", "X", "Y", "Focal (mm)", "Time"]
         )
         self.images_table.itemSelectionChanged.connect(self._on_cam_selected)
         self.images_table.cellDoubleClicked.connect(self._on_cam_double_clicked)
@@ -190,6 +191,12 @@ class ReferencePane(QWidget):
     def marker_is_control(self, name: str) -> bool:
         return self._marker_roles.get(name, True)
 
+    def control_marker_names(self) -> list[str]:
+        return [m.name for m in self._marker_rows if self.marker_is_control(m.name)]
+
+    def check_marker_names(self) -> list[str]:
+        return [m.name for m in self._marker_rows if not self.marker_is_control(m.name)]
+
     def set_marker_role(self, name: str, is_control: bool):
         self._marker_roles[name] = bool(is_control)
         self._render_markers()
@@ -235,7 +242,7 @@ class ReferencePane(QWidget):
         t.blockSignals(True)
         t.setSortingEnabled(False)
         if self.view_mode == "source":
-            headers = ["Image", "Band", "Lon", "Lat", "Alt (m)", "X", "Y", "Focal (mm)", "Time"]
+            headers = ["Image", "Band", "Enabled", "Quality", "Lon", "Lat", "Alt (m)", "X", "Y", "Focal (mm)", "Time"]
         elif self.view_mode == "estimated":
             headers = ["Image", "Band", "Source", "Est X", "Est Y", "Est Z", "Yaw", "Pitch", "Roll"]
         elif self.view_mode == "errors":
@@ -247,7 +254,8 @@ class ReferencePane(QWidget):
         t.setRowCount(len(self._camera_rows))
         for r, c in enumerate(self._camera_rows):
             if self.view_mode == "source":
-                vals = [c.name, c.band, _fmt(c.lon, 7), _fmt(c.lat, 7), _fmt(c.alt),
+                vals = [c.name, c.band, "yes" if c.enabled else "no", _fmt(c.quality),
+                        _fmt(c.lon, 7), _fmt(c.lat, 7), _fmt(c.alt),
                         _fmt(c.src_x), _fmt(c.src_y), c.focal_mm, c.datetime]
             elif self.view_mode == "estimated":
                 est = c.est_xyz or (None, None, None)
