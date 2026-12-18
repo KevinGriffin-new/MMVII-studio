@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .. import compare as cmpmod
+from .. import env_discovery
 from .. import gcp as gcpmod
 from .. import geodata
 from .. import lens as lensmod
@@ -206,8 +207,17 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel()
         self.statusBar().addPermanentWidget(self.status_label)
         self._update_actions()
-        exe = mmvii.find_mmvii()
-        self.append_log(f"MMVII binary: {exe}" if exe else "MMVII binary not found/invalid: choose Tools ▸ MMVII ▸ Executable….")
+        self._log_startup_environment()
+
+    def _log_startup_environment(self):
+        try:
+            exe, src = mmvii.resolve_executable()
+            health = env_discovery.mmvii_install_health(Path(exe))
+            self.append_log(f"MMVII binary: {exe} ({src})")
+            for w in health.warnings:
+                self.append_log(f"  warning: {w}")
+        except FileNotFoundError:
+            self.append_log("MMVII binary not found: choose Tools ▸ MMVII ▸ Executable… or run scripts/bundle_mmvii.py.")
         exe = ms.find_metashape()
         self.append_log(f"Metashape: {exe}" if exe else "Metashape not found (optional): set METASHAPE_EXE.")
 
@@ -319,6 +329,7 @@ class MainWindow(QMainWindow):
         self.act_ms_compare = self._action(ms_menu, "Compare with &MMVII orientation…", self.metashape_compare)
 
         m.addSeparator()
+        self.act_env_check = self._action(m, "&Environment && Setup Check…", self.show_environment_check)
         self._action(m, "Camera &Calibration (Cameras & lenses tab)", lambda: self.tabs.setCurrentWidget(self.lens_view))
         self._action(m, "&PPK Geotags / RTKLIB…", self.import_ppk)
         self._action(m, "ASPRS 2024 &QC tab", lambda: self.tabs.setCurrentWidget(self.qc_view))
@@ -326,6 +337,12 @@ class MainWindow(QMainWindow):
         # 9. Help
         m = self.menuBar().addMenu("&Help")
         self._action(m, "&About MMVII Studio…", self._about)
+
+    def show_environment_check(self):
+        rep = env_discovery.check_environment()
+        text = rep.summary()
+        self.append_log(text)
+        QMessageBox.information(self, "Environment & Setup Check", text)
 
     def _make_toolbar(self):
         tb = QToolBar("Toolbar", self)

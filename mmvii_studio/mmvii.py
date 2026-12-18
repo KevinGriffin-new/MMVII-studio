@@ -22,9 +22,12 @@ from pathlib import Path
 from typing import Callable, Sequence
 from uuid import uuid4
 
+from . import env_discovery
 from ._process_tree import ProcessTree
 
 _REPO_BIN = Path(__file__).resolve().parents[2] / "bin" / "MMVII"
+_BUNDLED_BIN = env_discovery.bundled_mmvii_path()
+_common_candidates = env_discovery.common_mmvii_candidates
 _SETTING = "executables/mmvii"
 _OUTPUT_LIMIT = 2 * 1024 * 1024  # tail in memory; persistent log is complete
 
@@ -59,7 +62,7 @@ def set_executable(path: str, settings=None):
 
 
 def resolve_executable(exe: str | None = None) -> tuple[str, str]:
-    """Explicit argument > MMVII_BIN > saved preference > PATH > repo bin.
+    """Explicit > MMVII_BIN > saved preference > bundled > PATH > repo bin > common install paths.
 
     Invalid explicit choices fail closed, rather than silently running a different
     installation. Environment overrides retain precedence over GUI preferences.
@@ -71,13 +74,19 @@ def resolve_executable(exe: str | None = None) -> tuple[str, str]:
         if candidate:
             if not _valid_executable(candidate):
                 raise FileNotFoundError(f"Invalid MMVII {source}: {candidate}. "
-                                        "Choose MMVII ▸ Executable… or fix MMVII_BIN.")
+                                        "Choose Tools ▸ MMVII ▸ Executable… or fix MMVII_BIN.")
             return str(Path(candidate).expanduser().resolve()), source
-    for source, candidate in (("PATH", shutil.which("MMVII")), ("repository bin", str(_REPO_BIN))):
+    auto = [
+        ("bundled with Studio", str(_BUNDLED_BIN)),
+        ("PATH", shutil.which("MMVII")),
+        ("repository bin", str(_REPO_BIN)),
+        *((f"auto-discovered ({label})", str(p)) for p, label in _common_candidates()),
+    ]
+    for source, candidate in auto:
         if candidate and _valid_executable(candidate):
             return str(Path(candidate).resolve()), source
-    raise FileNotFoundError("MMVII binary not found. Choose MMVII ▸ Executable…, "
-                            "set MMVII_BIN, or add MMVII to PATH.")
+    raise FileNotFoundError("MMVII binary not found. Choose Tools ▸ MMVII ▸ Executable…, "
+                            "bundle MMVII with scripts/bundle_mmvii.py, or add MMVII to PATH.")
 
 
 def find_mmvii() -> str | None:

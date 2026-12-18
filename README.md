@@ -170,37 +170,57 @@ adjustment with different control/check splits (cross-validation).
 
 ## Run
 
-Needs a built MMVII (https://github.com/micmac-V2/MMVII). From this folder (the repo root
-of MMVII-studio, or `studio/` inside an MMVII checkout):
+### Quick start (photogrammetry users)
+
+From this folder, launch Studio with one command — first run creates `.venv` automatically:
+
+- **macOS / Linux:**
+  ```bash
+  ./start.sh [project-folder]
+  ```
+- **Windows:** double-click `start.bat` or run:
+  ```bat
+  start.bat [project-folder]
+  ```
+
+To check whether MMVII, RTKLIB, Metashape, and PROJ are detected without opening the GUI:
+```bash
+./start.sh --doctor
+```
+
+### Automatic MMVII discovery & bundling
+
+Studio looks for `MMVII` in this order:
+1. Explicit job path or `--mmvii <path>`
+2. `$MMVII_BIN`
+3. Saved preference (**Tools ▸ MMVII ▸ Executable…**, stored in `QSettings("MMVII", "Studio")`)
+4. **Bundled MMVII** inside `mmvii_studio/vendor/mmvii/bin/`
+5. `PATH`
+6. Repository-relative `../bin/MMVII`
+7. Common local build/install folders (`../MMVII/bin`, `~/code/MMVII/bin`, `~/MMVII/bin`, `/opt/homebrew/bin`, `/Applications/MMVII`, `C:\Program Files\MMVII\bin`, etc.)
+
+Invalid explicit/`MMVII_BIN`/saved paths still fail closed instead of silently falling back.
+To copy a local MMVII build (binary, shared libraries, `MMVII-RessourceDir/`, and
+`MMVII-LocalParameters/`) directly into Studio so it works offline and ships inside installers:
+
+```bash
+python scripts/bundle_mmvii.py --auto              # finds ~/code/MMVII or PATH
+# or point to a specific build:
+python scripts/bundle_mmvii.py /path/to/MMVII
+# or via the GUI: Tools -> MMVII -> Executable... -> "Copy MMVII into Studio bundle..."
+```
+
+### Developer setup
 
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
 .venv/bin/python -m mmvii_studio [project-folder]
 ```
 
-Choose a local executable with **MMVII ▸ Executable…**; the selection is saved in
-Studio's existing per-user `QSettings("MMVII", "Studio")` store. Discovery order is an
-explicit backend job path, `$MMVII_BIN`, the saved preference, `PATH`, then `../bin/MMVII`
-(when `studio/` sits inside an MMVII checkout). Clearing the preference restores automatic
-discovery. Invalid configured paths stop the job instead of selecting another installation.
-`MMVII_BIN` still overrides the preference; no machine-specific path is hardcoded.
-
-**MMVII ▸ Diagnostics (offline)…** reads the binary's command inventory without running
-photogrammetry or requesting a licence (`--version` is not used). A listed command does
-**not** imply that Studio has an integrated alignment/depth workflow. Unknown inventory
-formats remain unknown.
-
-The existing **Import ▸ Ground control points…** now runs in a background Qt worker,
-streams its log, supports **MMVII ▸ Cancel job**, and records a separate local job log and
-manifest under `Studio-MMVII/jobs/`. Success requires fresh, parseable output with the
-requested GCP names and finite coordinates. Cancelled/failed jobs may leave partial outputs;
-they are not reported as successful. Project switching is disabled during an MMVII job.
-
-Native MMVII jobs need no Metashape, licence server or network; automatic PROJ network
-access is disabled for the subprocess (required grids must already be installed). Metashape
-remains an optional, separately licensed reference provider. This patch does **not** implement
-raw-photo alignment, orientation from imported tracks, or depth reconstruction.
-See [native MMVII workflow status and job API](docs/MMVII-native.md) for limits and next steps.
+**Tools ▸ MMVII ▸ Diagnostics (offline)…** reads the binary's command inventory without running
+photogrammetry or requesting a licence (`--version` is not used). **Tools ▸ Environment &
+Setup Check…** summarizes MMVII (including `MMVII-RessourceDir` layout health), RTKLIB,
+Metashape, and PROJ. See [docs/MMVII-native.md](docs/MMVII-native.md) for limits and job API.
 
 The project folder is the folder holding the images (subfolders such as MicaSense
 `0000SET/000/` are scanned too). Studio writes `studio.json` and, through MMVII,
@@ -216,21 +236,23 @@ The project folder is the folder holding the images (subfolders such as MicaSens
 
 ## Installer
 
-A Windows installer (`.msi`) is built with [Briefcase](https://briefcase.readthedocs.io),
-configured under `[tool.briefcase]` in `pyproject.toml`. It bundles its own Python 3.12, so
-the target machine needs nothing else; MMVII and Metashape are not included and are found as
-described above. From the repo root:
+A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
+[Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in
+`pyproject.toml`. It bundles its own Python 3.12 so the target machine needs no Python setup.
+
+To include MMVII inside the installer, stage your built MMVII first (it is git-ignored under
+`mmvii_studio/vendor/mmvii/` and automatically picked up by Briefcase `sources = ["mmvii_studio"]`):
 
 ```bash
+python scripts/bundle_mmvii.py /path/to/MMVII
 uv tool run --python 3.12 --from briefcase briefcase create windows --no-input
 uv tool run --python 3.12 --from briefcase briefcase build windows
 uv tool run --python 3.12 --from briefcase briefcase run windows        # try the built app
 uv tool run --python 3.12 --from briefcase briefcase package windows --adhoc-sign
 ```
 
-The MSI lands in `dist/` (about 160 MB; the app is about 640 MB installed, under
-`Program Files\Kevin Griffin\MMVII Studio`). It is unsigned, so Windows SmartScreen warns on
-first install.
+The MSI lands in `dist/` (about 160 MB without MMVII; unsigned, so Windows SmartScreen warns on
+first install).
 
 If `package` stops at "Unable to unpack WiX MSI file" even though the hash was verified,
 msiexec could not read Briefcase's cache folder. Copy `wix-cli-x64.msi` from
