@@ -29,6 +29,8 @@ class LensView(QWidget):
         self.rows: list[dict] = []
         self.sensors: list[tuple[dict, Path]] = []  # Metashape calibrations of the loaded result
         self.ms_label = ""
+        self.mmvii_label = ""
+        self.mmvii_calibs: dict[str, lensmod.Calibration] = {}
         self.info: lensmod.LensInfo | None = None
 
         self.table = QTableWidget(0, len(COLUMNS))
@@ -107,6 +109,12 @@ class LensView(QWidget):
         self.ms_label, self.sensors = label, sensors
         self._selected()
 
+    def set_mmvii(self, label: str, calibs: dict[str, lensmod.Calibration]):
+        """Calibrations of the active MMVII orientation folder."""
+        self.mmvii_label = label
+        self.mmvii_calibs = dict(calibs)
+        self._selected()
+
     def _selected(self):
         r = self.table.currentRow()
         if not (0 <= r < len(self.rows)) or self.root is None:
@@ -157,7 +165,8 @@ class LensView(QWidget):
         self.height_note.setText(note if height else "no altitude above ground in the metadata")
         self._update_coverage()
 
-        cals = [c for c in (self._nominal(info), info.factory, self._metashape(info, row)) if c is not None]
+        cals = [c for c in (self._nominal(info), info.factory, self._mmvii(info),
+                            self._metashape(info, row)) if c is not None]
         self.params.setColumnCount(1 + len(cals))
         self.params.setHorizontalHeaderLabels(["Parameter"] + [c.source for c in cals])
         rows = lensmod.param_rows(cals)
@@ -169,14 +178,26 @@ class LensView(QWidget):
         notes = list(info.notes)
         if self.ms_label and not any(c.source.startswith("Metashape") for c in cals):
             notes.append(f"No Metashape calibration of this camera in the {self.ms_label} result.")
-        elif not self.ms_label:
-            notes.append("Metashape ▸ Align photos estimates a calibration (Optimize Cameras).")
+        elif not self.ms_label and not self.mmvii_label:
+            notes.append("Load an MMVII orientation or run Metashape ▸ Align photos to compare calibrations.")
         self.labels["notes"].setText("\n".join(notes))
         self._plot(cals)
 
     def _nominal(self, info: lensmod.LensInfo):
         f = info.focal_px
         return lensmod.Calibration("Nominal (EXIF)", info.width, info.height, f) if f else None
+
+    def _mmvii(self, info: lensmod.LensInfo):
+        if not self.mmvii_calibs:
+            return None
+        c = lensmod.match_mmvii_calibration(self.mmvii_calibs, info.band, info.width, info.height)
+        if c is None:
+            return None
+        copy = lensmod.Calibration(
+            f"MMVII ({self.mmvii_label})" if self.mmvii_label else c.source,
+            c.width, c.height, c.f, c.cx, c.cy, c.k1, c.k2, c.k3, c.k4, c.p1, c.p2, c.b1, c.b2,
+        )
+        return copy
 
     def _metashape(self, info: lensmod.LensInfo, row: dict | None):
         path = lensmod.match_sensor(self.sensors, info.band, info.width, info.height)

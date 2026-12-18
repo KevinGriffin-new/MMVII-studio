@@ -26,6 +26,7 @@ from pyproj import CRS, Transformer
 from . import geodata
 from . import lens as lensmod
 from . import metashape as ms
+from . import mmvii_ori
 from .project import horizontal
 
 OUT_DIR = "Studio-Ortho"
@@ -95,18 +96,35 @@ class PosedCamera:
     name: str
     path: Path
     centre: tuple[float, float, float]  # in the project CRS
-    rot: np.ndarray  # camera-to-ENU: columns are the camera's x (right), y (down), z (viewing)
+    rot: np.ndarray  # camera-to-ENU (Metashape) or camera-to-world (MMVII): columns = x right, y down, z view
     cal: lensmod.Calibration
-    m: np.ndarray = field(default=None, repr=False)  # ECEF -> camera rotation
+    rot_frame: str = "enu"  # "enu" (Metashape) or "world" (MMVII in project CRS)
+    m: np.ndarray = field(default=None, repr=False)  # ECEF -> camera (enu) or world -> camera (world)
     c_ecef: np.ndarray = field(default=None, repr=False)
+    c_world: np.ndarray = field(default=None, repr=False)
     bbox: tuple[float, float, float, float] = (0, 0, 0, 0)  # ground footprint: xmin, xmax, ymin, ymax
 
-    def prepare(self, frames: LocalFrames):
-        self.m = self.rot.T @ frames.enu(self.centre[0], self.centre[1])
-        self.c_ecef = frames.ecef(*[[v] for v in self.centre])[:, 0]
+    def prepare(self, frames: LocalFrames | None = None):
+        if self.rot_frame == "world":
+            self.m = self.rot.T
+            self.c_world = np.asarray(self.centre, dtype=float)
+            self.c_ecef = None
+        else:
+            if frames is None:
+                raise OrthoError("ENU camera requires LocalFrames")
+            self.m = self.rot.T @ frames.enu(self.centre[0], self.centre[1])
+            self.c_ecef = frames.ecef(*[[v] for v in self.centre])[:, 0]
+            self.c_world = np.asarray(self.centre, dtype=float)
 
     def to_pixels(self, p_ecef: np.ndarray):
         return project(self.cal, self.m @ (p_ecef - self.c_ecef[:, None]))
+
+    def to_pixels_world(self, px: np.ndarray, py: np.ndarray, pz: np.ndarray,
+                        p_ecef: np.ndarray | None = None):
+        if self.rot_frame == "world":
+            pts = np.vstack([np.ravel(px), np.ravel(py), np.ravel(pz)])
+            return project(self.cal, self.m @ (pts - self.c_world[:, None]))
+        return self.to_pixels(p_ecef)
 
     def footprint(self, ground: float, pad: float = 0.1):
         """Bounding box of the image corners and edge midpoints on a level plane (no distortion)."""
@@ -114,7 +132,7 @@ class PosedCamera:
         us = np.array([0, w / 2, w, w, w, w / 2, 0, 0], float)
         vs = np.array([0, 0, 0, h / 2, h, h, h, h / 2], float)
         d = np.vstack([(us - w / 2 - c.cx) / c.f, (vs - h / 2 - c.cy) / c.f, np.ones_like(us)])
-        d = self.rot @ d  # ENU directions; up is negative for a downward-looking camera
+        d = self.rot @ d  # ENU/world directions; up is negative for a downward-looking camera
         up = np.minimum(d[2], -0.05)  # cap near-horizontal rays
         t = (ground - self.centre[2]) / up
         xs, ys = self.centre[0] + t * d[0], self.centre[1] + t * d[1]
@@ -154,11 +172,38 @@ def cameras_from_metashape(res: ms.AlignResult, root: Path) -> tuple[list[PosedC
         if not path.is_file():
             notes.append(f"{c.label}: image not found ({path})")
             continue
-        cams.append(PosedCamera(c.label, path, c.est, np.array(c.rot, float).reshape(3, 3), cal))
+        cams.append(PosedCamera(c.label, path, c.est, np.array(c.rot, float).reshape(3, 3), cal, rot_frame="enu"))
     if no_pose:
         notes.append(f"{no_pose} image(s) not aligned or without a pose (results before 2026-10 lack rotations)")
     if res.info.get("bands") and len(res.info["bands"]) > 1:
         notes.append(f"Multispectral rig: only the master band ({res.info['bands'][0]}) is orthorectified")
+    return cams, notes
+
+
+def cameras_from_mmvii(ori: mmvii_ori.MMVIIOrientation, root: Path,
+                       image_paths: list[str] | None = None) -> tuple[list[PosedCamera], list[str]]:
+    """Build world-frame ``PosedCamera`` objects from an ``MMVIIOrientation``."""
+    root = Path(root)
+    by_name: dict[str, Path] = {}
+    for rel in image_paths or []:
+        p = Path(rel)
+        full = p if p.is_absolute() else root / p
+        by_name[full.name] = full
+    cams, notes = [], []
+    for pose in ori.poses:
+        cal = ori.calibration_for(pose)
+        if cal is None:
+            notes.append(f"{pose.image}: calibration '{pose.calib_name}' not found in {ori.folder}")
+            continue
+        cand = Path(pose.image)
+        if not cand.is_absolute():
+            cand = root / cand
+        if not cand.is_file():
+            cand = by_name.get(pose.image_key, cand)
+        if not cand.is_file():
+            notes.append(f"{pose.image}: image not found under {root}")
+            continue
+        cams.append(PosedCamera(pose.image_key, cand, pose.center, pose.rot, cal, rot_frame="world"))
     return cams, notes
 
 
@@ -239,16 +284,39 @@ def suggest_resolution(cams: list[PosedCamera], ground: float) -> float:
 def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings | None = None,
                  on_log=None, cancelled=None) -> ms.ProductsResult:
     """Orthorectify the images of the Metashape alignment in align_dir (see the module docstring)."""
+    res = ms.read_result(Path(align_dir))
+    cams, notes = cameras_from_metashape(res, Path(root))
+    return _orthorectify_cameras(
+        cams, notes, Path(align_dir), crs, settings=settings, on_log=on_log, cancelled=cancelled,
+        label=res.info.get("label"), crs_name=res.info.get("crs_name") or crs.name,
+        band_names=res.info.get("bands") or [],
+    )
+
+
+def orthorectify_mmvii(ori_dir: Path, root: Path, crs: CRS, settings: OrthoSettings | None = None,
+                       image_paths: list[str] | None = None, on_log=None, cancelled=None) -> ms.ProductsResult:
+    """Orthorectify images directly from an MMVII orientation folder (``Ori-PerspCentral-*.xml``)."""
+    ori = mmvii_ori.read_orientation(Path(ori_dir))
+    cams, notes = cameras_from_mmvii(ori, Path(root), image_paths=image_paths)
+    return _orthorectify_cameras(
+        cams, notes, Path(ori_dir), crs, settings=settings, on_log=on_log, cancelled=cancelled,
+        label=f"MMVII {ori.name}", crs_name=crs.name, band_names=[],
+    )
+
+
+def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent: Path, crs: CRS,
+                          settings: OrthoSettings | None = None, on_log=None, cancelled=None,
+                          label: str | None = None, crs_name: str | None = None,
+                          band_names: list[str] | None = None) -> ms.ProductsResult:
     t0 = time.time()
     s = settings or OrthoSettings()
     log = on_log or (lambda line: None)
-    res = ms.read_result(Path(align_dir))
-    cams, notes = cameras_from_metashape(res, Path(root))
     for n in notes:
         log(n)
     if not cams:
         raise OrthoError("No aligned camera with a pose, calibration and image to orthorectify")
-    frames = LocalFrames(crs)
+    needs_ecef = any(c.rot_frame != "world" for c in cams)
+    frames = LocalFrames(crs) if needs_ecef else None
     hcrs = horizontal(crs)
 
     if s.dem is not None:
@@ -318,7 +386,7 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
             continue
         idx = np.flatnonzero(ok)
         px, py, pz = gx[idx], gy[idx], z[idx]
-        p = frames.ecef(px, py, pz)
+        p = frames.ecef(px, py, pz) if frames is not None else None
         best = np.full(len(idx), np.inf)
         choice = np.full(len(idx), -1)
         bu, bv = np.zeros(len(idx)), np.zeros(len(idx))
@@ -326,7 +394,7 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
         for k, c in enumerate(cams):
             if c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2]:
                 continue
-            u, v = c.to_pixels(p)
+            u, v = c.to_pixels_world(px, py, pz, p)
             inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
             d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
             better = inside & (d < best)
@@ -342,7 +410,7 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
         log("Orthorectify 100%")
 
     covered = source > 0
-    out = Path(align_dir) / OUT_DIR
+    out = Path(out_parent) / OUT_DIR
     out.mkdir(exist_ok=True)
     slug = _slug(s.dem_label)
 
@@ -380,18 +448,18 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
                           epsg, vert)
 
     used = np.unique(source[covered]) - 1
-    band_names = res.info.get("bands") or []
-    if band_names:
-        band_names = band_names[:1] if bands == 1 else band_names[:bands]
+    bnames = list(band_names or [])
+    if bnames:
+        bnames = bnames[:1] if bands == 1 else bnames[:bands]
     elif bands == 3 and dtype == np.uint8:
-        band_names = ["RGB"]
+        bnames = ["RGB"]
     else:
-        band_names = [res.info.get("label") or f"Band {k + 1}" for k in range(bands)][:bands]
+        bnames = [label or f"Band {k + 1}" for k in range(bands)][:bands]
     product = {"name": f"Studio ortho on {s.dem_label}", "kind": "ortho",
                "files": {"tif": f"ortho_{slug}.tif", "preview": f"ortho_{slug}_preview.tif",
                          "source": f"source_{slug}.tif", "source_preview": f"source_{slug}_preview.tif",
                          "seams": f"seams_{slug}.csv"},
-               "info": {"resolution": res_out, "width": cols, "height": rows, "bands": band_names,
+               "info": {"resolution": res_out, "width": cols, "height": rows, "bands": bnames,
                         "left": extent[0], "right": extent[1], "bottom": extent[2], "top": extent[3],
                         "dem": str(s.dem) if s.dem else None, "dem_label": s.dem_label,
                         "plane_height": None if s.dem else s.height, "height_offset": s.height_offset,
@@ -403,13 +471,13 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
         old = json.loads(result_path.read_text()).get("products", []) if result_path.is_file() else []
     except ValueError:
         old = []
-    info = {"ok": True, "studio": True, "label": res.info.get("label"), "crs_name": res.info.get("crs_name"),
+    info = {"ok": True, "studio": True, "label": label, "crs_name": crs_name,
             "total_s": round(time.time() - t0, 1), "warnings": [],
             "products": [p for p in old if p.get("name") != product["name"]] + [product]}
     result_path.write_text(json.dumps(info, indent=1))
     log(f"Ortho on {s.dem_label}: {cols} × {rows} at {res_out:g}, {100 * covered.mean():.0f}% covered "
         f"from {len(used)} images → {out / product['files']['tif']}")
-    return read_studio(Path(align_dir))
+    return read_studio(Path(out_parent))
 
 
 @dataclass
@@ -456,7 +524,7 @@ def _ncc_shift(a: np.ndarray, b: np.ndarray, search: int):
     return i - search + di, j - search + dj, float(scores[i, j])
 
 
-def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames, height, image, source: np.ndarray,
+def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, image, source: np.ndarray,
                   left: float, top: float, res: float, max_points: int = 150, patch: int = 48,
                   search: int = 6, min_ncc: float = 0.6, seed: int = 0) -> list[SeamPoint]:
     """Geometric mismatch along the seamlines: at sample points where two images meet, render
@@ -486,10 +554,11 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames, height, image, s
         gz = height(gx.ravel(), gy.ravel())
         if not np.isfinite(gz).all():
             continue
-        p = frames.ecef(gx.ravel(), gy.ravel(), gz)
+        px, py = gx.ravel(), gy.ravel()
+        p = frames.ecef(px, py, gz) if frames is not None else None
         grey = []
         for cam in (a, b):
-            u, v = cams[cam].to_pixels(p)
+            u, v = cams[cam].to_pixels_world(px, py, gz, p)
             w, hh = cams[cam].cal.width, cams[cam].cal.height
             if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
                 break
