@@ -18,8 +18,13 @@ doing the photogrammetry. Studio runs the `MMVII` binary and displays what it wr
 | Geoids (ch. 1.1) | The **3D** tab warns when PROJ is missing the geoid grid needed for heights |
 | Camera calibration info | **Cameras & lenses** tab: one row per camera model, band and image size. For the selected row: sensor size, focal length, field of view, ground sampling distance and image footprint at a flying height (from DJI's relative altitude or the GPS altitudes, editable), the spectral band (XMP, or the book's RedEdge-M table), and the nominal (EXIF), factory (MicaSense / DJI XMP) and Metashape calibrations side by side with their radial distortion curves |
 
-Not yet available with MMVII (Metashape does them, see below): marker placement in images, alignment and bundle adjustment, camera
-calibration estimation, dense cloud, DEM, orthomosaic.
+## Native MMVII SfM (Image Quality, Alignment, Clean Tie Points & Optimize Cameras)
+
+- **Image Quality (`Workflow ▸ Analyze Image Quality…`):** estimates per-image sharpness (Tenengrad + Laplacian high-frequency ratio on 8-bit and 16-bit images), populates the **Quality** column in the **Reference** pane, and lets you disable blurry frames below a threshold (default `0.50`).
+- **Tie Points (`Tools ▸ Tie Points ▸ Import NIXY Tie Points…` / explicit matchers):** reads pre-computed `NIXY` track files (`<id> <image> <x> <y>`) or runs an explicit local provider (such as OpenCV SIFT + RANSAC when `opencv-python` is installed — never a silent fallback), then imports into MMVII via `MMVII ImportTiePMul`.
+- **Native Alignment (`Workflow ▸ Align Photos (Native MMVII)…`):** executes the verified MMVII hierarchical SfM pipeline step-by-step through `mmvii.run_job()` (`OriCreateCalib` → `OriPoseSelecAllPAir` → `OriPoseEstimRelAllPairs` → `OriPoseEstimRelAllTriplets` → `OriPoseEstimGlobHierarchical`, plus optional `GCPAbsOri`) with live Console streaming, `Jobs` dock tracking, and cancellation.
+- **Clean Tie Points (`Tools ▸ Tie Points ▸ Clean Tie Points…`):** triangulates multi-view tracks against the active MMVII orientation and filters by Metashape 2.3.2's four criteria (**Reprojection Error**, **Reconstruction Uncertainty**, **Image Count**, **Projection Accuracy**) with live affected-track counts and optional re-import via `ImportTiePMul`.
+- **Optimize Cameras (`Tools ▸ Optimize Cameras (MMVII OriBundleAdj)…` or Reference pane `Optimize…`):** maps Metashape's 11 intrinsic checkboxes (`f, cx, cy, k1..k4, p1, p2, b1, b2`) directly to MMVII's `PPFzCal` regex (`F, PPx, PPy, K1..K4, p1, p2, b1, b2`), respects Reference pane **Control vs. Check** checkboxes via `GCPFilter`, supports optional `SysCoCreateRTL`, and auto-loads the optimized orientation into the 3D, Reference, Lenses, and Photo views.
 
 ## Metashape reference
 
