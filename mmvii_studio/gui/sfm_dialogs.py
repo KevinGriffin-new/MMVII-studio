@@ -430,6 +430,8 @@ class OptimizeCamerasDialog(QDialog):
         gcp3d_sets: Sequence[str],
         gcp2d_sets: Sequence[str],
         *,
+        topo_dirs: Sequence[str] = (),
+        block_dirs: Sequence[str] = (),
         image_pattern: str = r".*\.(jpg|jpeg|tif|tiff|png)$",
         active_ori: str = "",
         control_names: Sequence[str] = (),
@@ -438,7 +440,7 @@ class OptimizeCamerasDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Optimize Cameras (MMVII OriBundleAdj)")
-        self.resize(660, 620)
+        self.resize(680, 680)
         self.control_names = list(control_names)
         self.check_names = list(check_names)
 
@@ -494,8 +496,8 @@ class OptimizeCamerasDialog(QDialog):
         self.lbl_freeze.setStyleSheet("color: gray;")
         pgrid.addWidget(self.lbl_freeze, 3, 0, 1, 4)
 
-        # ---- GCPs & Solver ----
-        gcp_box = QGroupBox("Ground Control & Solver")
+        # ---- GCPs, Scale Bars, Rigid Rig & Solver ----
+        gcp_box = QGroupBox("Ground Control, Scale Bars, Rigid Rig & Solver")
         gform = QFormLayout(gcp_box)
         self.cb_gcp = QCheckBox("Include GCPs in bundle adjustment")
         self.cb_gcp.setChecked(bool(gcp3d_sets and gcp2d_sets))
@@ -520,6 +522,16 @@ class OptimizeCamerasDialog(QDialog):
         self.cb_ctrl_only.setChecked(bool(self.control_names and self.check_names))
         self.cb_ctrl_only.setEnabled(bool(self.control_names))
 
+        self.topo_combo = QComboBox()
+        self.topo_combo.addItem("(none)", "")
+        for d in topo_dirs:
+            self.topo_combo.addItem(d, d)
+
+        self.block_combo = QComboBox()
+        self.block_combo.addItem("(none)", "")
+        for d in block_dirs:
+            self.block_combo.addItem(d, d)
+
         self.cb_rtl = QCheckBox("Create RTL local tangent frame before BA (SysCoCreateRTL)")
         self.cb_rtl.setChecked(False)
         self.spin_iter = QSpinBox()
@@ -542,6 +554,8 @@ class OptimizeCamerasDialog(QDialog):
         gform.addRow("GCP 3D set:", r3)
         gform.addRow("GCP 2D (MesIm):", r2)
         gform.addRow(self.cb_ctrl_only)
+        gform.addRow("Scale Bars (TopoDirIn):", self.topo_combo)
+        gform.addRow("Rigid Rig (InInstrBlock):", self.block_combo)
         gform.addRow(self.cb_rtl)
         rs = QHBoxLayout()
         rs.addWidget(QLabel("Iterations:"))
@@ -569,7 +583,8 @@ class OptimizeCamerasDialog(QDialog):
 
         for w in (self.pat_edit, self.out_ori):
             w.textChanged.connect(self._update_preview)
-        for w in (self.in_ori, self.tiep_combo, self.gcp3d_combo, self.gcp2d_combo):
+        for w in (self.in_ori, self.tiep_combo, self.gcp3d_combo, self.gcp2d_combo,
+                  self.topo_combo, self.block_combo):
             w.currentTextChanged.connect(self._update_preview)
         for w in (self.spin_tp_sigma, self.spin_tp_thr, self.spin_gcp3d, self.spin_gcp2d,
                   self.spin_iter, self.spin_lvm):
@@ -584,6 +599,7 @@ class OptimizeCamerasDialog(QDialog):
         if use_gcp and self.cb_ctrl_only.isChecked() and self.control_names:
             gcp_filter = sfm.control_gcp_filter(self.control_names)
         kw = {attr: cb.isChecked() for attr, cb in self.param_boxes.items()}
+        blk = str(self.block_combo.currentData() or "")
         return sfm.OptimizeConfig(
             image_pattern=self.pat_edit.text().strip() or r".*",
             in_ori=self.in_ori.currentText().strip(),
@@ -596,6 +612,9 @@ class OptimizeCamerasDialog(QDialog):
             gcp2d_dir=self.gcp2d_combo.currentText().strip() if use_gcp else "",
             gcp2d_sigma=self.spin_gcp2d.value(),
             gcp_filter=gcp_filter,
+            topo_dir=str(self.topo_combo.currentData() or ""),
+            block_in_dir=blk,
+            block_out_dir=f"{blk}_BA" if blk else "",
             create_rtl=self.cb_rtl.isChecked(),
             nb_iter=self.spin_iter.value(),
             lvm=self.spin_lvm.value(),

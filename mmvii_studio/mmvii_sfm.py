@@ -99,6 +99,16 @@ class OptimizeConfig:
     ref_sigma_tr: float = -1.0
     ref_sigma_rot: float = -1.0
 
+    # Optional topometry / scale bars (MMVII ImportOBS -> TopoDirIn)
+    topo_dir: str = ""
+
+    # Optional rigid multi-camera block (MMVII BlockInstrInitCam -> InInstrBlock / BOI)
+    block_in_dir: str = ""
+    block_out_dir: str = ""
+    block_name: str = ""
+    boi_rel_sig_tr: float = 1.0
+    boi_rel_sig_rot: float = 1.0
+
     # Optional local tangent frame (RTL) setup
     create_rtl: bool = False
     rtl_name: str = "RTL"
@@ -267,6 +277,20 @@ def build_bundle_adj_cmd(cfg: OptimizeConfig) -> list[str]:
         cmd.append(f"GCP2D=[{cfg.gcp2d_dir},{_fmt_num(cfg.gcp2d_sigma)}]")
     if cfg.gcp_filter and (cfg.gcp3d_dir or cfg.gcp2d_dir):
         cmd.append(f"GCPFilter={cfg.gcp_filter}")
+
+    if cfg.topo_dir:
+        cmd.append(f"TopoDirIn={cfg.topo_dir}")
+
+    if cfg.block_in_dir:
+        from . import rig as rigmod
+        cmd.append(f"InInstrBlock={cfg.block_in_dir}")
+        if cfg.block_out_dir:
+            cmd.append(f"OutInstrBlock={cfg.block_out_dir}")
+        cmd.append(rigmod.build_boi_arg(
+            cfg.block_name,
+            rel_sig_tr=cfg.boi_rel_sig_tr,
+            rel_sig_rot=cfg.boi_rel_sig_rot,
+        ))
 
     if cfg.ref_ori and cfg.ref_sigma_tr > 0:
         if cfg.ref_sigma_rot > 0:
