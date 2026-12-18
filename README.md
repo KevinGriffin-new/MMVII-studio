@@ -372,17 +372,25 @@ mmvii-studio [project-folder]
 
 #### Apple Developer ID Signing & Notarization Secrets (GitHub Actions)
 
-Add these under **Repository Settings ▸ Secrets and variables ▸ Actions**:
+Add these 5 secrets under **Repository Settings ▸ Secrets and variables ▸ Actions** (same names
+used in `music-chop`). Tagged releases (`v*`) fail fast if signing or notarization secrets are
+missing so an unsigned build is never published; manual dry-runs (`publish_release: false`)
+fall back to ad-hoc signing until secrets are added.
 
 | Secret | Required for | How to obtain |
 |---|---|---|
-| `APPLE_CERT_P12_BASE64` | Developer ID signing | Export *Developer ID Application* cert + private key from Keychain Access as `.p12`, then `base64 -i dev_id.p12 \| pbcopy` |
-| `APPLE_CERT_PASSWORD` | Developer ID signing | Password chosen when exporting the `.p12` |
-| `APPLE_SIGNING_IDENTITY` | Optional | Auto-detected from `.p12` if omitted (e.g. `Developer ID Application: Name (TEAMID)`) |
-| `APPLE_API_KEY_P8_BASE64` | Notarization (recommended) | App Store Connect API Key `.p8`, base64-encoded (`base64 -i AuthKey_XXXX.p8 \| pbcopy`) |
-| `APPLE_API_KEY_ID` | Notarization (recommended) | 10-character Key ID from App Store Connect |
-| `APPLE_API_ISSUER_ID` | Notarization (recommended) | Issuer UUID from App Store Connect |
-| `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD` | Notarization (alternative) | Used automatically if App Store Connect API Key secrets are not set |
+| `MACOS_CERT_P12` | Developer ID signing | Export *Developer ID Application* cert + private key from Keychain Access as `.p12`, then `base64 -i cert.p12 \| pbcopy` |
+| `MACOS_CERT_PASSWORD` | Developer ID signing | Password chosen when exporting the `.p12` |
+| `APPLE_ID` | Notarization | Apple Developer account email |
+| `APPLE_APP_PASSWORD` | Notarization | App-specific password (`appleid.apple.com` ▸ Sign-In & Security) |
+| `APPLE_TEAM_ID` | Notarization | 10-character Apple Developer Team ID |
+| `APPLE_API_KEY_P8_BASE64` / `_ID` / `_ISSUER_ID` | Optional alternative | App Store Connect API key (used if `APPLE_ID` is unset) |
+
+Local macOS signing & notarization also works directly against your existing keychain profile:
+```bash
+DEVELOPER_ID="Developer ID Application: ..." NOTARY_PROFILE=your-notary-profile \
+  scripts/sign_and_notarize_macos.sh "build/mmvii-studio/macos/app/MMVII Studio.app" dist/MMVII-Studio.dmg
+```
 
 To build a dry-run Homebrew release bundle without publishing a GitHub Release, trigger
 *Actions ▸ Release & Homebrew Formula ▸ Run workflow* (leaving `publish_release` unchecked)

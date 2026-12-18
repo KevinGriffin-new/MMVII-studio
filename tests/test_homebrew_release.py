@@ -157,6 +157,9 @@ def test_macos_signing_assets_and_release_workflow():
 
     sign_sh = ROOT / "scripts" / "sign_and_notarize_macos.sh"
     assert sign_sh.is_file()
+    sign_text = sign_sh.read_text(encoding="utf-8")
+    assert "notarytool log" in sign_text
+    assert "REQUIRE_SIGNING" in sign_text
     if shutil.which("bash"):
         proc = subprocess.run(["bash", "-n", str(sign_sh)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
@@ -168,7 +171,12 @@ def test_macos_signing_assets_and_release_workflow():
         "package_wheelhouse.py",
         "build_homebrew_formula.py",
         "sign_and_notarize_macos.sh",
-        "APPLE_CERT_P12_BASE64",
+        "MACOS_CERT_P12",
+        "MACOS_CERT_PASSWORD",
+        "APPLE_ID",
+        "APPLE_APP_PASSWORD",
+        "APPLE_TEAM_ID",
+        "REQUIRE_SIGNING",
         "brew install local/mmvii/mmvii-studio",
         "brew test local/mmvii/mmvii-studio",
         "mmvii-studio.rb",
