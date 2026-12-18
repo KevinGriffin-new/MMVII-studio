@@ -129,3 +129,31 @@ def test_jobs_pane_lifecycle(app, tmp_path, monkeypatch):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_raw_and_braw_import_actions(app, tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    import synth
+
+    # Stage one Canon-like CR2 (TIFF container) and one synthetic .braw clip
+    synth.make_canon_like_tiff(tmp_path, name="IMG_1001.CR2")
+    braw_path = synth.make_braw(tmp_path / "CLIP_0001.braw", frames=12)
+
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        assert not win.act_raw.isEnabled()
+        assert not win.act_braw.isEnabled()
+
+        win.open_project(tmp_path)
+        assert win.act_raw.isEnabled()
+        assert win.act_braw.isEnabled()
+
+        win.import_braw_motion()
+        assert (tmp_path / "CLIP_0001_attitude.csv").is_file()
+        assert (tmp_path / "CLIP_0001.ori").is_file()
+        assert "Camera motion read for 1 of 1 clip(s)" in win.log.toPlainText()
+        assert braw_path.is_file()
+    finally:
+        win.close()
+        app.processEvents()
