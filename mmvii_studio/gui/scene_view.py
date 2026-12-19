@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushBu
 
 from .. import dense as densemod
 from .. import geodata
+from .. import mesh as meshmod
 from ..bands import band_sort_key
 from .map_view import BAND_COLORS
 
@@ -27,6 +28,7 @@ LAYERS = {
     "Coded targets": True,
     "GCPs": True,
     "Dense cloud": True,
+    "Mesh": True,
     "Region box": True,
 }
 CLOUD_MODES = ("Colors", "Elevation", "Classes", "Confidence")
@@ -205,7 +207,8 @@ class SceneView(QWidget):
                  mmvii_aligned: list[SceneCamera] | None = None,
                  mmvii_size: tuple[float, float, float] | None = None,
                  cloud_obj: geodata.PointCloud | None = None,
-                 region: densemod.RegionBox | None = None):
+                 region: densemod.RegionBox | None = None,
+                 mesh_data: meshmod.MeshData | None = None):
         """cams: (band, x, y, z, path) GPS positions; gcps / targets: (name, x, y, z);
         aligned: Metashape's cameras; mmvii_aligned: MMVII cameras; image_size: (width, height, focal)
         in pixels for frusta; cloud: (xyz n x 3, rgb n x 3 in 0..1) or full PointCloud via cloud_obj."""
@@ -220,18 +223,21 @@ class SceneView(QWidget):
             self._region = region
         elif self._region is None and cloud is not None and len(cloud[0]):
             self._region = densemod.RegionBox.from_points(cloud[0], pad_frac=0.03)
+        elif self._region is None and mesh_data is not None and mesh_data.n_vertices:
+            self._region = densemod.RegionBox.from_points(mesh_data.vertices, pad_frac=0.03)
 
         self.note.setText(note)
         self._pending = (
             (cams, gcps, note),
             {"aligned": aligned, "image_size": image_size, "targets": targets, "cloud": cloud,
              "mmvii_aligned": mmvii_aligned, "mmvii_size": mmvii_size,
-             "cloud_obj": cloud_obj, "region": self._region},
+             "cloud_obj": cloud_obj, "region": self._region, "mesh_data": mesh_data},
         )
         for name in LAYERS:  # disable boxes for empty layers
             n = {"GPS positions": len(cams), "Aligned cameras": len(aligned),
                  "MMVII cameras": len(mmvii_aligned), "Coded targets": len(targets), "GCPs": len(gcps),
                  "Dense cloud": 0 if cloud is None else len(cloud[0]),
+                 "Mesh": 0 if mesh_data is None else mesh_data.n_faces,
                  "Region box": 1 if self._region is not None else 0}[name]
             self.boxes[name].setEnabled(n > 0)
             self.boxes[name].setText(f"{name} ({n})" if (n and name != "Region box") else name)
@@ -244,7 +250,8 @@ class SceneView(QWidget):
         allxyz = ([c[1:4] for c in cams] + [g[1:] for g in gcps] + [a.xyz for a in aligned]
                   + [a.xyz for a in mmvii_aligned] + [t[1:] for t in targets])
         self._origin = (np.array(allxyz, dtype=float).mean(axis=0) if allxyz else
-                        cloud[0].mean(axis=0) if cloud is not None and len(cloud[0]) else np.zeros(3))
+                        cloud[0].mean(axis=0) if cloud is not None and len(cloud[0]) else
+                        mesh_data.vertices.mean(axis=0) if mesh_data is not None and mesh_data.n_vertices else np.zeros(3))
         o = self._origin
         self._gps = {c[4]: c for c in cams}
         self._cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in aligned}
@@ -287,6 +294,21 @@ class SceneView(QWidget):
                 cloud[0] - o, scalars=(np.clip(rgb01, 0.0, 1.0) * 255).astype(np.uint8),
                 rgb=True, point_size=2, render_points_as_spheres=False,
             ))
+        if mesh_data is not None and mesh_data.n_faces > 0:
+            import pyvista as pv
+            tri = np.hstack([np.full((mesh_data.n_faces, 1), 3, dtype=np.int32), mesh_data.faces]).ravel()
+            poly = pv.PolyData(mesh_data.vertices - o, tri)
+            tex = None
+            if mesh_data.uvs is not None and mesh_data.texture_path is not None and mesh_data.texture_path.is_file():
+                try:
+                    poly.active_texture_coordinates = mesh_data.uvs
+                    tex = pv.read_texture(str(mesh_data.texture_path))
+                except Exception:
+                    tex = None
+            if tex is not None:
+                self._add("Mesh", p.add_mesh(poly, texture=tex))
+            else:
+                self._add("Mesh", p.add_mesh(poly, color="#c8d0d8", show_edges=False, smooth_shading=True))
         if self._region is not None:
             self._add("Region box", p.add_mesh(
                 region_wireframe(self._region, o), color=REGION_COLOR, line_width=2.0,
@@ -298,7 +320,7 @@ class SceneView(QWidget):
                                               render_points_as_spheres=True, label=layer))
                 self._add(layer, p.add_point_labels(xyz, [g[0] for g in pts], font_size=10, point_size=1,
                                                     shape_opacity=0.3, always_visible=True))
-        if allxyz or cloud is not None:
+        if allxyz or cloud is not None or (mesh_data is not None and mesh_data.n_faces > 0):
             if allxyz:
                 p.add_legend(bcolor=None, face="circle")
             p.show_grid(xtitle="X - x0", ytitle="Y - y0", ztitle="Z - z0")

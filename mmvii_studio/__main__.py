@@ -30,6 +30,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Print detected MMVII, RTKLIB, Metashape, and PROJ status and exit.")
     p.add_argument("--mcp", action="store_true",
                    help="Run the headless Model Context Protocol (MCP) server over stdio.")
+    p.add_argument("-r", "--run-script", metavar="SCRIPT.PY",
+                   help="Execute a Python automation script headlessly with studio_api pre-bound and exit.")
     p.add_argument("--bundle-mmvii", metavar="SOURCE",
                    help="Copy MMVII binary and resource folders from SOURCE into Studio's bundled slot and exit.")
     return p
@@ -67,6 +69,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.mcp:
         from . import mcp_server
         return mcp_server.main()
+
+    if args.run_script:
+        from . import studio_api
+        try:
+            studio_api.run_script(
+                Path(args.run_script),
+                project_root=Path(args.project) if args.project else None,
+                script_args=qt_args,
+            )
+            return 0
+        except SystemExit as e:
+            return int(e.code) if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except Exception as e:
+            print(f"Script error ({args.run_script}): {e}", file=sys.stderr)
+            return 1
 
     from PySide6.QtWidgets import QApplication
     from .gui.main_window import MainWindow

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
+from .. import batch as batchmod
 from .. import braw as brawmod
 from .. import compare as cmpmod
 from .. import dense as densemod
@@ -21,6 +22,7 @@ from .. import gcp as gcpmod
 from .. import geodata
 from .. import lens as lensmod
 from .. import markers
+from .. import mesh as meshmod
 from .. import metashape as ms
 from .. import mmvii
 from .. import mmvii_ori
@@ -29,11 +31,14 @@ from .. import ortho as orthomod
 from .. import ppk
 from .. import quality as qualmod
 from .. import reflectance as reflmod
+from .. import report as reportmod
 from .. import rig as rigmod
+from .. import shapes as shapesmod
 from .. import targets as targmod
 from .. import tiepoints as tpmod
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from ..raw import bayer_camera, extract_bayer_planes, read_raw_info
+from .console_dock import PythonConsoleDock
 from .crs_widget import CRSEdit
 from .dense_dem_dialogs import (BuildContoursDialog, BuildDemDialog,
                                 BuildDenseCloudDialog, ClassifyGroundDialog)
@@ -44,6 +49,8 @@ from .map_view import MapCamera, MapGCP, MapView
 from .metashape_dialog import AlignDialog, AlignWorker, ProductsDialog, start_worker
 from .mmvii_dialog import ExecutableDialog, MMVIIWorker
 from .ortho_dialog import OrthoDialog
+from .phase6_dialogs import (BatchProcessDialog, BuildMeshDialog,
+                             GenerateReportDialog, ShapesMeasureDialog)
 from .photo_view import MarkerOverlay, PhotoView
 from .photos_dock import PhotosPane
 from .ppk_dialog import PPKDialog
@@ -151,7 +158,12 @@ class MainWindow(QMainWindow):
         self._project_gcps: list[tuple[str, float, float, float]] = []
         self.marker_store = markers.MarkerStore()
         self.scalebar_store = targmod.ScaleBarStore()
+        self.shape_store: shapesmod.ShapeStore | None = None
         self._studio_cloud_path: Path | None = None
+        self._studio_mesh_path: Path | None = None
+        self._mesh_cache: tuple | None = None  # (path, mtime, MeshData)
+        self._last_volumes: list[tuple[str, shapesmod.VolumeReport]] = []
+        self._last_profiles: list[tuple[str, shapesmod.ElevationProfile]] = []
         self.ms_products: ms.ProductsResult | None = None
         self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
@@ -213,12 +225,16 @@ class MainWindow(QMainWindow):
         self.log.setMaximumBlockCount(5000)
         self.log_dock = self._dock("Console", self.log, Qt.DockWidgetArea.BottomDockWidgetArea)
 
+        self.py_console = PythonConsoleDock(self, self)
+        self.py_console_dock = self._dock("Python Console", self.py_console, Qt.DockWidgetArea.BottomDockWidgetArea)
+
         self.jobs_pane = JobsPane(self)
         self.jobs_pane.cancelRequested.connect(self._cancel_active_job)
         self.jobs_dock = self._dock("Jobs", self.jobs_pane, Qt.DockWidgetArea.BottomDockWidgetArea)
 
         self.tabifyDockWidget(self.photos_dock, self.log_dock)
-        self.tabifyDockWidget(self.log_dock, self.jobs_dock)
+        self.tabifyDockWidget(self.log_dock, self.py_console_dock)
+        self.tabifyDockWidget(self.py_console_dock, self.jobs_dock)
         self.log_dock.raise_()
 
         self._make_menus()
@@ -268,6 +284,8 @@ class MainWindow(QMainWindow):
         self.act_write_mesim = self._action(exp, "Marker observations (MMVII &MesIm XML)…", self.write_mesim_xml)
         self.act_export_mesim_mmvii = self._action(exp, "Marker observations (MMVII &ImportMesImGCP)…",
                                                    self.export_mesim_mmvii)
+        exp.addSeparator()
+        self.act_generate_report = self._action(exp, "Generate &Report (PDF)…", self.generate_pdf_report)
         m.addSeparator()
         self.act_crs = self._action(m, "Coordinate &system…", self.choose_crs)
         m.addSeparator()
@@ -280,7 +298,8 @@ class MainWindow(QMainWindow):
         # 3. View
         m = self.menuBar().addMenu("&View")
         panes = m.addMenu("&Panes")
-        for d in (self.workspace_dock, self.reference_dock, self.photos_dock, self.log_dock, self.jobs_dock):
+        for d in (self.workspace_dock, self.reference_dock, self.photos_dock,
+                  self.log_dock, self.py_console_dock, self.jobs_dock):
             panes.addAction(d.toggleViewAction())
 
         # 4. Workflow
@@ -292,10 +311,13 @@ class MainWindow(QMainWindow):
         self.act_ms_align = self._action(m, "&Align Photos (Metashape reference)…", self.metashape_align)
         m.addSeparator()
         self.act_build_cloud = self._action(m, "Build Point &Cloud (Dense MVS)…", self.build_dense_cloud)
+        self.act_build_mesh = self._action(m, "Build &Model (Mesh && Texture)…", self.build_mesh)
         self.act_build_dem = self._action(m, "Build &DEM (DSM / DTM)…", self.build_dem)
         self.act_ms_products = self._action(m, "Build &Products (Metashape reference)…",
                                             self.metashape_products)
         self.act_ortho = self._action(m, "Build &Orthomosaic (Studio differential / True-Ortho)…", self.orthorectify)
+        m.addSeparator()
+        self.act_batch_process = self._action(m, "&Batch Process…", self.run_batch_process)
         m.addSeparator()
         self.act_native_cancel = self._action(m, "&Cancel MMVII job", self.cancel_mmvii)
         self.act_ms_cancel = self._action(m, "Cancel &Metashape / Ortho run", self.metashape_cancel)
@@ -365,7 +387,10 @@ class MainWindow(QMainWindow):
         self.act_calibrate_reflectance = self._action(m, "Calibrate &Reflectance (Panel / DLS)…",
                                                       self.calibrate_reflectance)
         self.act_contours = self._action(m, "Generate &Contours (GeoJSON / DXF)…", self.generate_contours)
+        self.act_shapes = self._action(m, "&Shapes, Elevation Profile && Volume…", self.manage_shapes_and_volumes)
         m.addAction(self.act_analyze_quality)
+        m.addSeparator()
+        self.act_run_script = self._action(m, "Run Python &Script…", self.run_python_script)
         m.addSeparator()
 
         mmvii_menu = m.addMenu("&MMVII")
@@ -452,8 +477,11 @@ class MainWindow(QMainWindow):
                   self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align,
                   self.act_detect_targets, self.act_print_targets, self.act_scalebars,
                   self.act_rig_calib, self.act_calibrate_reflectance,
-                  self.act_build_cloud, self.act_build_dem, self.act_classify_ground, self.act_contours):
+                  self.act_build_cloud, self.act_build_mesh, self.act_build_dem,
+                  self.act_classify_ground, self.act_contours,
+                  self.act_shapes, self.act_batch_process, self.act_generate_report):
             a.setEnabled(has and not native)
+        self.act_run_script.setEnabled(not native)
         self.act_raw.setEnabled(has and not native and any(im.is_raw for im in self.project.images))
         self.act_braw.setEnabled(has and not native)
         has_tp_sets = has and bool(tpmod.list_tiepoint_sets(self.project.root))
@@ -500,10 +528,16 @@ class MainWindow(QMainWindow):
         self.project = Project.open(root)
         self.mmvii_ori = None
         self._studio_cloud_path = None
+        self._studio_mesh_path = None
         self._cloud_cache = None
+        self._mesh_cache = None
+        self._last_volumes = []
+        self._last_profiles = []
         self.products_view.set_contours(None)
         self.marker_store = markers.MarkerStore.load(self.project.root)
         self.scalebar_store = targmod.ScaleBarStore.load(self.project.root)
+        self.shape_store = shapesmod.ShapeStore.load(self.project.root)
+        self.py_console.bind_project(self.project.root)
         recent = [str(root)] + [p for p in self.settings.value("recent", [], type=list) if p != str(root)]
         self.settings.setValue("recent", recent[:10])
         self._fill_recent()
@@ -1368,6 +1402,164 @@ class MainWindow(QMainWindow):
         self.refresh_views()
         self.products_view.set_result(self._merged_products, self._units(), force=True)
 
+    # ---------------- Phase 6: mesh/texture, shapes/volumes, batch, scripting & PDF report ----------------
+    def _available_orthos(self) -> list[tuple[str, Path]]:
+        orthos: list[tuple[str, Path]] = []
+        seen: set[Path] = set()
+        for prods in (self._merged_products, self.ms_products):
+            if prods is None:
+                continue
+            for pr in prods.products:
+                if pr.kind != "ortho":
+                    continue
+                path = pr.path(prods.out_dir, "tif") or pr.path(prods.out_dir, "preview")
+                if path and path.is_file() and path.resolve() not in seen:
+                    seen.add(path.resolve())
+                    orthos.append((pr.name, path))
+        return orthos
+
+    def build_mesh(self):
+        p = self.project
+        if not p:
+            return
+        region = self.scene_view.current_region()
+        dlg = BuildMeshDialog(
+            p.root, self._available_dems(), self._available_orthos(),
+            has_region=region is not None, parent=self,
+        )
+        if not dlg.exec():
+            return
+        pid = dlg.provider_id()
+        if pid == "openmvs_mesh":
+            import subprocess
+            mvs_in = Path(dlg.mvs_edit.text().strip())
+            if not mvs_in.is_file():
+                QMessageBox.information(self, "Build Model", f"OpenMVS dense scene not found: {mvs_in}")
+                return
+            out_dir = Path(dlg.out_edit.text().strip() or (p.root / densemod.STUDIO_PRODUCTS_DIR / "surface_mesh.obj")).parent
+            cmds = meshmod.build_openmvs_mesh_commands(
+                mvs_in, out_dir,
+                decimate=dlg.spin_decimate.value(),
+                refine=dlg.cb_refine.isChecked(),
+                texture=dlg.cb_texture.isChecked(),
+            )
+
+            def _run_mvs(cancel=None, on_log=None):
+                for cmd in cmds:
+                    if cancel and cancel.is_set():
+                        raise RuntimeError("OpenMVS mesh cancelled")
+                    if on_log:
+                        on_log(f"=== {' '.join(cmd)} ===\n")
+                    proc = subprocess.run(cmd, cwd=p.root, capture_output=True, text=True)
+                    if on_log and proc.stdout:
+                        on_log(proc.stdout)
+                    if proc.returncode != 0:
+                        raise RuntimeError(proc.stderr or f"{cmd[0]} exited with code {proc.returncode}")
+                cand_obj = out_dir / "scene_mesh_textured.obj"
+                if cand_obj.is_file():
+                    self._studio_mesh_path = cand_obj
+                    self._mesh_cache = None
+                return {"provider": "openmvs_mesh", "out_dir": str(out_dir)}
+
+            self._start_mmvii("OpenMVS Mesh & Texture", _run_mvs)
+            return
+
+        dem_p = Path(dlg.dem_edit.text().strip())
+        if not dem_p.is_file():
+            QMessageBox.information(self, "Build Model", "Choose an existing DEM GeoTIFF first.")
+            return
+        out_obj = Path(dlg.out_edit.text().strip() or (p.root / densemod.STUDIO_PRODUCTS_DIR / "surface_mesh.obj"))
+        tex_raw = str(dlg.ortho_combo.currentData() or "")
+        tex_p = Path(tex_raw) if tex_raw else None
+        try:
+            res = meshmod.build_mesh_from_dem(
+                dem_p, out_obj,
+                stride=dlg.spin_stride.value(),
+                ortho_texture=tex_p,
+                region=region if dlg.cb_region.isChecked() else None,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Build Model", str(e))
+            return
+        self._studio_mesh_path = out_obj
+        self._mesh_cache = None
+        self.append_log(
+            f"Built 2.5D mesh: {res['vertices']:,} vertices, {res['faces']:,} faces, "
+            f"area {res['surface_area_m2']:,.1f} m² → {out_obj}"
+        )
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.scene_view)
+
+    def manage_shapes_and_volumes(self):
+        p = self.project
+        if not p:
+            return
+        if self.shape_store is None:
+            self.shape_store = shapesmod.ShapeStore.load(p.root)
+        epsg = horizontal(p.effective_crs()).to_epsg()
+        dlg = ShapesMeasureDialog(p.root, self.shape_store, self._available_dems(), epsg=epsg, parent=self)
+        dlg.exec()
+        if dlg.last_volume is not None:
+            self._last_volumes = [v for v in self._last_volumes if v[0] != dlg.last_volume[0]] + [dlg.last_volume]
+            name, vr = dlg.last_volume
+            self.append_log(
+                f"Stockpile Volume ({name}): cut {vr.cut_volume:.2f}, fill {vr.fill_volume:.2f}, "
+                f"net {vr.net_volume:+.2f} m³ (area {vr.area_2d:.1f} m²)"
+            )
+        if dlg.last_profile is not None:
+            self._last_profiles = [v for v in self._last_profiles if v[0] != dlg.last_profile[0]] + [dlg.last_profile]
+            name, pr = dlg.last_profile
+            self.append_log(f"Elevation Profile ({name}): 2D {pr.length_2d:.1f} m, 3D {pr.length_3d:.1f} m")
+
+    def run_batch_process(self):
+        p = self.project
+        if not p:
+            return
+        dlg = BatchProcessDialog(p.root, parent=self)
+        if not dlg.exec():
+            return
+        plan = dlg.batch_plan()
+        if not plan.steps:
+            return
+
+        def _worker(cancel=None, on_log=None):
+            res = batchmod.run_batch(p.root, plan, on_log=on_log, cancelled=cancel)
+            if not res.ok:
+                failed = [f"{s.label}: {s.error}" for s in res.steps if s.status == "failed"]
+                raise RuntimeError("Batch failed: " + "; ".join(failed))
+            return res.to_dict()
+
+        self._start_mmvii(f"Batch ({len(plan.steps)} steps)", _worker)
+
+    def generate_pdf_report(self):
+        p = self.project
+        if not p:
+            return
+        dlg = GenerateReportDialog(p.root, self)
+        if not dlg.exec():
+            return
+        out_pdf = dlg.output_path()
+        try:
+            res = reportmod.generate_pdf_report(
+                p.root, out_pdf, dlg.options(),
+                ori=self.mmvii_ori,
+                products=self._merged_products,
+                volume_reports=self._last_volumes,
+                profile_reports=self._last_profiles,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Generate Report", str(e))
+            return
+        self.append_log(f"Generated PDF Processing Report ({res['pages']} pages, {res['size_bytes']:,} bytes) → {out_pdf}")
+        QMessageBox.information(self, "Generate Report", f"Saved {res['pages']}-page PDF report:\n{out_pdf}")
+
+    def run_python_script(self):
+        self.py_console_dock.show()
+        self.py_console_dock.raise_()
+        self.py_console.run_script_file_dialog()
+        if self.project is not None:
+            self.refresh_views()
+
     def _mmvii_failed(self, message):
         self.jobs_pane.finish_job(self._native_job_id, "Failed", message)
         self._native_job_id = None
@@ -2097,9 +2289,21 @@ class MainWindow(QMainWindow):
         elif self.ms_products is not None and (aligned or (res and res.info.get("local_frame"))):
             cloud, cloud_obj, cloud_note = self._load_cloud(self.ms_products)
             note += (" " if note and cloud_note else "") + cloud_note
+        mesh_data = None
+        if self._studio_mesh_path is not None and self._studio_mesh_path.is_file():
+            mkey = (self._studio_mesh_path, self._studio_mesh_path.stat().st_mtime)
+            if self._mesh_cache is None or self._mesh_cache[:2] != mkey:
+                try:
+                    self._mesh_cache = (*mkey, meshmod.read_obj_mesh(self._studio_mesh_path))
+                except (OSError, ValueError) as e:
+                    self.append_log(f"Cannot read mesh {self._studio_mesh_path}: {e}")
+                    self._mesh_cache = None
+            if self._mesh_cache is not None:
+                mesh_data = self._mesh_cache[2]
+                note += (" " if note else "") + f"Mesh ({self._studio_mesh_path.name}): {mesh_data.n_faces:,} faces."
         self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets,
                                  cloud=cloud, mmvii_aligned=mmvii_aligned, mmvii_size=mmvii_size,
-                                 cloud_obj=cloud_obj)
+                                 cloud_obj=cloud_obj, mesh_data=mesh_data)
 
     def _load_ply_cloud(self, path: Path, bands: list[str]):
         """((xyz, rgb), PointCloud, note) for a PLY file, cached by (path, mtime)."""
