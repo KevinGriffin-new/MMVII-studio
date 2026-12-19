@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "mmvii-studio"
 version = "0.1.0"
 description = "Desktop front end for MMVII: project setup, image import, GCPs and map view"
 requires-python = ">=3.10"
-license = {text = "CeCILL-B"}
+license = "CECILL-B"
+license-files = ["LICENSE.md"]
 dependencies = [
     # Only QtCore/QtGui/QtWidgets are used; the full PySide6 adds ~450 MB of add-ons
     # (WebEngine, PDF, ...) to the installer.
