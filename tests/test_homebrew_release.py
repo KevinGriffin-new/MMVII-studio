@@ -183,6 +183,6 @@ def test_macos_signing_assets_and_release_workflow():
         "mmvii-studio-cask.rb",
         "Casks/mmvii-studio.rb",
         "SHA256SUMS.txt",
-        "macos-14",
+        "macos-latest",
     ):
         assert required in text

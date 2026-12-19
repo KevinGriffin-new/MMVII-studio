@@ -88,7 +88,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             platform: macos-arm64
           - os: ubuntu-latest
             platform: linux-x86_64
@@ -123,7 +123,7 @@ jobs:
   macos-app-dmg:
     name: Build, Sign & Notarize macOS App DMG (arm64)
     needs: prepare
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -182,7 +182,7 @@ jobs:
   homebrew-release:
     name: Build & Smoke-Test Homebrew Formula & Cask (macOS)
     needs: [prepare, package-wheelhouse, macos-app-dmg]
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -256,7 +256,7 @@ jobs:
           {
             echo "### Homebrew Release Artifacts (${{ needs.prepare.outputs.tag }})"
             echo ""
-            echo "- Verified live \`brew install\` and \`brew test\` on \`macos-14\` (Apple Silicon)"
+            echo "- Verified live \`brew install\` and \`brew test\` on \`macos-latest\` (Apple Silicon)"
             echo "- Generated macOS App DMG + Homebrew Cask (\`mmvii-studio-cask.rb\`) and Formula (\`mmvii-studio.rb\`)"
             echo ""
             echo '```bash'
