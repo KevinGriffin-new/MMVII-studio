@@ -57,6 +57,9 @@ cleanup_paths = [
 test_requires = ["pytest"]
 
 [tool.briefcase.app.mmvii-studio.macOS]
+# Build a native Apple Silicon (arm64) app on macos-latest; universal2 lipo merging fails
+# on mismatched fontTools/VTK wheels and roughly doubles the .app bundle size.
+universal_build = false
 entitlement."com.apple.security.cs.allow-jit" = true
 entitlement."com.apple.security.cs.allow-unsigned-executable-memory" = true
 entitlement."com.apple.security.cs.disable-library-validation" = true
