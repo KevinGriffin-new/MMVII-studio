@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
 
 from .. import braw as brawmod
 from .. import compare as cmpmod
+from .. import dense as densemod
 from .. import env_discovery
 from .. import gcp as gcpmod
 from .. import geodata
@@ -34,6 +35,8 @@ from .. import tiepoints as tpmod
 from ..project import Project, horizontal, missing_grids, reproject_xy, to_map_xy
 from ..raw import bayer_camera, extract_bayer_planes, read_raw_info
 from .crs_widget import CRSEdit
+from .dense_dem_dialogs import (BuildContoursDialog, BuildDemDialog,
+                                BuildDenseCloudDialog, ClassifyGroundDialog)
 from .gcp_dialog import GCPImportDialog
 from .jobs_dock import JobsPane
 from .lens_view import LensView
@@ -148,6 +151,7 @@ class MainWindow(QMainWindow):
         self._project_gcps: list[tuple[str, float, float, float]] = []
         self.marker_store = markers.MarkerStore()
         self.scalebar_store = targmod.ScaleBarStore()
+        self._studio_cloud_path: Path | None = None
         self.ms_products: ms.ProductsResult | None = None
         self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
         self.ms_result: ms.AlignResult | None = None
@@ -161,6 +165,7 @@ class MainWindow(QMainWindow):
         self.mmvii_ori: mmvii_ori.MMVIIOrientation | None = None
         self._merged_products: ms.ProductsResult | None = None
         self.ms_tag = "Metashape"  # what the running worker is, for its log lines and errors
+        self.products_view.patchRequested.connect(self._on_ortho_patch_requested)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
 
@@ -285,9 +290,12 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.act_native_align = self._action(m, "Align Photos (&Native MMVII)…", self.native_align_photos)
         self.act_ms_align = self._action(m, "&Align Photos (Metashape reference)…", self.metashape_align)
-        self.act_ms_products = self._action(m, "Build &Products (dense cloud, DEM, orthomosaic)…",
+        m.addSeparator()
+        self.act_build_cloud = self._action(m, "Build Point &Cloud (Dense MVS)…", self.build_dense_cloud)
+        self.act_build_dem = self._action(m, "Build &DEM (DSM / DTM)…", self.build_dem)
+        self.act_ms_products = self._action(m, "Build &Products (Metashape reference)…",
                                             self.metashape_products)
-        self.act_ortho = self._action(m, "Build &Orthomosaic (Studio differential)…", self.orthorectify)
+        self.act_ortho = self._action(m, "Build &Orthomosaic (Studio differential / True-Ortho)…", self.orthorectify)
         m.addSeparator()
         self.act_native_cancel = self._action(m, "&Cancel MMVII job", self.cancel_mmvii)
         self.act_ms_cancel = self._action(m, "Cancel &Metashape / Ortho run", self.metashape_cancel)
@@ -342,6 +350,11 @@ class MainWindow(QMainWindow):
         self.act_import_tiepoints = self._action(tp_menu, "&Import NIXY Tie Points…", self.import_nixy_tiepoints)
         self.act_clean_tiepoints = self._action(tp_menu, "&Clean Tie Points…", self.clean_tiepoints)
 
+        pc_menu = m.addMenu("&Point Cloud")
+        self.act_classify_ground = self._action(pc_menu, "&Classify Ground Points (PDAL / Native)…",
+                                                self.classify_ground_points)
+        pc_menu.addAction(self.act_build_dem)
+
         cam_menu = m.addMenu("&Camera")
         self.act_rig_calib = self._action(cam_menu, "&Multispectral Rigid Rig (MMVII BlockInstr)…",
                                           self.calibrate_rig)
@@ -351,6 +364,7 @@ class MainWindow(QMainWindow):
         self.act_optimize_cameras = self._action(m, "&Optimize Cameras (MMVII OriBundleAdj)…", self.optimize_cameras)
         self.act_calibrate_reflectance = self._action(m, "Calibrate &Reflectance (Panel / DLS)…",
                                                       self.calibrate_reflectance)
+        self.act_contours = self._action(m, "Generate &Contours (GeoJSON / DXF)…", self.generate_contours)
         m.addAction(self.act_analyze_quality)
         m.addSeparator()
 
@@ -437,7 +451,8 @@ class MainWindow(QMainWindow):
         for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori,
                   self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align,
                   self.act_detect_targets, self.act_print_targets, self.act_scalebars,
-                  self.act_rig_calib, self.act_calibrate_reflectance):
+                  self.act_rig_calib, self.act_calibrate_reflectance,
+                  self.act_build_cloud, self.act_build_dem, self.act_classify_ground, self.act_contours):
             a.setEnabled(has and not native)
         self.act_raw.setEnabled(has and not native and any(im.is_raw for im in self.project.images))
         self.act_braw.setEnabled(has and not native)
@@ -484,6 +499,9 @@ class MainWindow(QMainWindow):
             return
         self.project = Project.open(root)
         self.mmvii_ori = None
+        self._studio_cloud_path = None
+        self._cloud_cache = None
+        self.products_view.set_contours(None)
         self.marker_store = markers.MarkerStore.load(self.project.root)
         self.scalebar_store = targmod.ScaleBarStore.load(self.project.root)
         recent = [str(root)] + [p for p in self.settings.value("recent", [], type=list) if p != str(root)]
@@ -1141,6 +1159,215 @@ class MainWindow(QMainWindow):
             f"(albedo={cal.known_albedo:.4f}, factor={cal.scale_factor:.5g}, DLS={'on' if use_dls else 'off'})"
         )
 
+    # ---------------- Phase 5: dense cloud, ground class, DSM/DTM, contours & Draw Patch ----------------
+    def _default_cloud_ply(self) -> Path | None:
+        if self._studio_cloud_path and self._studio_cloud_path.is_file():
+            return self._studio_cloud_path
+        if self.ms_products is not None:
+            p = self.ms_products.get("Point cloud")
+            if p is not None:
+                cand = p.path(self.ms_products.out_dir, "ply")
+                if cand and cand.is_file():
+                    return cand
+        return None
+
+    def _available_dems(self) -> list[tuple[str, Path]]:
+        dems: list[tuple[str, Path]] = []
+        seen: set[Path] = set()
+        for src_label, prods in (("Studio", self._merged_products), ("Metashape", self.ms_products)):
+            if prods is None:
+                continue
+            for pr in prods.products:
+                if pr.kind != "dem":
+                    continue
+                path = pr.path(prods.out_dir, "tif") or pr.path(prods.out_dir, "preview")
+                if path and path.is_file() and path.resolve() not in seen:
+                    seen.add(path.resolve())
+                    name = pr.name if src_label == "Studio" else f"Metashape {pr.name}"
+                    dems.append((name, path))
+        return dems
+
+    def build_dense_cloud(self):
+        p = self.project
+        if not p:
+            return
+        oris = [d.name for d in mmvii_ori.list_orientations(p.root)]
+        if not oris and self.mmvii_ori is not None:
+            oris = [self.mmvii_ori.name]
+        dlg = BuildDenseCloudDialog(
+            p.root, oris, active_ori=self.mmvii_ori.name if self.mmvii_ori else "", parent=self,
+        )
+        if not dlg.exec():
+            return
+        pid = dlg.provider_id()
+        out_ws = p.root / (dlg.out_dir.text().strip() or "Studio-Dense")
+        if pid == "import_ply":
+            ply_str = dlg.ply_edit.text().strip()
+            if not ply_str or not Path(ply_str).is_file():
+                QMessageBox.information(self, "Build Point Cloud", "Choose a valid PLY point cloud file.")
+                return
+            self._studio_cloud_path = Path(ply_str)
+            self._cloud_cache = None
+            self.append_log(f"Loaded dense point cloud: {self._studio_cloud_path}")
+            self.refresh_views()
+            self.tabs.setCurrentWidget(self.scene_view)
+            return
+
+        ori_name = dlg.ori_combo.currentText().strip()
+        ori_dir = p.root / "MMVII-PhgrProj" / "Ori" / ori_name
+        if not ori_dir.is_dir():
+            QMessageBox.information(self, "Build Point Cloud", f"MMVII orientation '{ori_name}' not found.")
+            return
+        ori = mmvii_ori.read_orientation(ori_dir)
+        sparse_dir = densemod.export_mmvii_to_colmap(ori, out_ws / "sparse")
+        self.append_log(f"Exported MMVII orientation '{ori.name}' -> COLMAP model in {sparse_dir}")
+        if pid == "export_colmap":
+            return
+
+        import subprocess
+        if pid == "colmap":
+            cmds = densemod.build_colmap_mvs_commands(p.root, sparse_dir, out_ws / "colmap", dlg.downscale())
+        elif pid == "openmvs":
+            cmds = densemod.build_openmvs_commands(p.root, out_ws / "colmap", out_ws / "openmvs", max(0, dlg.downscale() // 2))
+        else:
+            QMessageBox.information(
+                self, "MMVII Epipolar Dense Matching",
+                "Exported sparse workspace. Run MMVII EpipRectification + DenseMatchEpipGen per stereo pair.",
+            )
+            return
+
+        def _run_external(cancel=None, on_log=None):
+            for cmd in cmds:
+                if cancel and cancel.is_set():
+                    raise RuntimeError("Dense MVS cancelled")
+                if on_log:
+                    on_log(f"=== {' '.join(cmd)} ===\n")
+                proc = subprocess.run(cmd, cwd=p.root, capture_output=True, text=True)
+                if on_log and proc.stdout:
+                    on_log(proc.stdout)
+                if proc.returncode != 0:
+                    raise RuntimeError(proc.stderr or f"{cmd[0]} exited with code {proc.returncode}")
+            fused = out_ws / "colmap" / "fused.ply"
+            if fused.is_file():
+                self._studio_cloud_path = fused
+            return {"provider": pid, "workspace": str(out_ws)}
+
+        self._start_mmvii(f"Dense MVS ({pid})", _run_external)
+
+    def classify_ground_points(self):
+        p = self.project
+        if not p:
+            return
+        dlg = ClassifyGroundDialog(p.root, self._default_cloud_ply(), self)
+        if not dlg.exec():
+            return
+        ply_in = Path(dlg.ply_edit.text().strip())
+        if not ply_in.is_file():
+            QMessageBox.information(self, "Classify Ground Points", "Choose an existing PLY point cloud.")
+            return
+        ply_out = p.root / densemod.STUDIO_PRODUCTS_DIR / f"{ply_in.stem}_classified.ply"
+        try:
+            res = densemod.classify_ground_points(
+                ply_in, ply_out, dlg.config(), provider=str(dlg.provider_combo.currentData()),
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Classify Ground Points", str(e))
+            return
+        self._studio_cloud_path = ply_out
+        self._cloud_cache = None
+        self.scene_view.cloud_mode.setCurrentText("Classes")
+        self.append_log(
+            f"Ground classification ({res['provider']}): {res['ground_points']:,} / {res['total_points']:,} "
+            f"ground points ({res['ground_pct']}%) → {ply_out}"
+        )
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.scene_view)
+
+    def build_dem(self):
+        p = self.project
+        if not p:
+            return
+        region = self.scene_view.current_region()
+        dlg = BuildDemDialog(p.root, self._default_cloud_ply(), has_region=region is not None, parent=self)
+        if not dlg.exec():
+            return
+        ply_in = Path(dlg.ply_edit.text().strip())
+        if not ply_in.is_file():
+            QMessageBox.information(self, "Build DEM", "Choose an existing PLY point cloud.")
+            return
+        cfg = dlg.dem_config(region=region)
+        try:
+            out_dir = p.root / densemod.STUDIO_PRODUCTS_DIR
+            densemod.build_dem_from_cloud(ply_in, out_dir, p.effective_crs(), cfg)
+        except Exception as e:
+            QMessageBox.critical(self, "Build DEM", str(e))
+            return
+        self.append_log(f"Built {cfg.label} from {ply_in.name} → {p.root / densemod.STUDIO_PRODUCTS_DIR}")
+        self.refresh_views()
+        self.tabs.setCurrentWidget(self.products_view)
+
+    def generate_contours(self):
+        p = self.project
+        if not p:
+            return
+        dlg = BuildContoursDialog(p.root, self._available_dems(), self)
+        if not dlg.exec():
+            return
+        dem_in = Path(dlg.dem_edit.text().strip())
+        if not dem_in.is_file():
+            QMessageBox.information(self, "Generate Contours", "Choose an existing DEM GeoTIFF.")
+            return
+        out_path = dlg.output_path()
+        try:
+            res = densemod.generate_contours(dem_in, out_path, dlg.contour_config())
+        except Exception as e:
+            QMessageBox.critical(self, "Generate Contours", str(e))
+            return
+        self.append_log(
+            f"Generated contours ({res['provider']}, interval={res['interval']} m) → {out_path}"
+        )
+        if out_path.suffix.lower() in (".geojson", ".json"):
+            self.products_view.set_contours(out_path)
+            self.tabs.setCurrentWidget(self.products_view)
+
+    def _on_ortho_patch_requested(self, product_name: str, polygon: list):
+        p = self.project
+        if not p or len(polygon) < 3:
+            return
+        # Resolve aligned cameras & Studio-Ortho parent folder (MMVII preferred if ortho came from MMVII)
+        parent_dir: Path | None = None
+        cams: list[orthomod.PosedCamera] = []
+        if self.mmvii_ori is not None:
+            cand = orthomod.read_studio(self.mmvii_ori.folder)
+            if cand and cand.get(product_name) is not None:
+                parent_dir = self.mmvii_ori.folder
+                cams, _ = orthomod.cameras_from_mmvii(self.mmvii_ori, p.root, [im.path for im in p.images])
+        if parent_dir is None and self.ms_result is not None:
+            cand = orthomod.read_studio(self.ms_result.out_dir)
+            if cand and cand.get(product_name) is not None:
+                parent_dir = self.ms_result.out_dir
+                cams, _ = orthomod.cameras_from_metashape(self.ms_result, p.root)
+        if parent_dir is None or not cams:
+            QMessageBox.information(self, "Draw Patch", "Could not locate aligned cameras for this Studio ortho.")
+            return
+        cam_names = [c.name for c in cams]
+        chosen, ok = QInputDialog.getItem(
+            self, "Draw Patch — Choose Source Image",
+            f"Force pixels inside the drawn {len(polygon)}-vertex polygon to use image:",
+            cam_names, 0, False,
+        )
+        if not ok or not chosen:
+            return
+        patch = orthomod.OrthoPatch(polygon=tuple((float(x), float(y)) for x, y in polygon), camera_name=chosen)
+        try:
+            orthomod.apply_ortho_patch(parent_dir, product_name, patch, cams, p.effective_crs())
+        except Exception as e:
+            QMessageBox.critical(self, "Draw Patch", str(e))
+            return
+        self.append_log(f"Applied Draw Patch on '{product_name}' using source image {chosen}")
+        self.refresh_views()
+        self.products_view.set_result(self._merged_products, self._units(), force=True)
+
     def _mmvii_failed(self, message):
         self.jobs_pane.finish_job(self._native_job_id, "Failed", message)
         self._native_job_id = None
@@ -1319,12 +1546,7 @@ class MainWindow(QMainWindow):
             if not ok:
                 return
             use_ms = choice.startswith("Metashape")
-        dems = []
-        if self.ms_products is not None:
-            for p in self.ms_products.products:
-                path = p.path(self.ms_products.out_dir, "tif") or p.path(self.ms_products.out_dir, "preview")
-                if p.kind == "dem" and path and path.is_file():
-                    dems.append((f"Metashape {p.name}", path))
+        dems = self._available_dems()
         if use_ms:
             res = self.ms_result
             label = res.info.get("label") or res.out_dir.name
@@ -1469,8 +1691,16 @@ class MainWindow(QMainWindow):
                 mmvii_studio = orthomod.read_studio(self.mmvii_ori.folder)
             except (OSError, ValueError, KeyError) as e:
                 self.append_log(f"Cannot read Studio orthos in {orthomod.studio_dir(self.mmvii_ori.folder)}: {e}")
+        studio_prods = None
+        sp_dir = self.project.root / densemod.STUDIO_PRODUCTS_DIR
+        if ms.has_products(sp_dir):
+            try:
+                studio_prods = ms.read_products(sp_dir)
+            except (OSError, ValueError, KeyError) as e:
+                self.append_log(f"Cannot read Studio products in {sp_dir}: {e}")
         merged = orthomod.merge_products(self.ms_products, studio)
         merged = orthomod.merge_products(merged, mmvii_studio)
+        merged = orthomod.merge_products(merged, studio_prods)
         self._merged_products = merged
         self.products_view.set_result(merged, self._units())
         self.qc_view.set_context(self.project.root, merged, self._project_gcps, self._units())
@@ -1860,30 +2090,38 @@ class MainWindow(QMainWindow):
             if first_cal is not None:
                 mmvii_size = (first_cal.width, first_cal.height, first_cal.f)
             note += (" " if note else "") + f"MMVII orientation '{self.mmvii_ori.name}': {len(mmvii_aligned)} poses."
-        cloud = None
-        if self.ms_products is not None and (aligned or (res and res.info.get("local_frame"))):
-            cloud, cloud_note = self._load_cloud(self.ms_products)
+        cloud, cloud_obj = None, None
+        if self._studio_cloud_path is not None and self._studio_cloud_path.is_file():
+            cloud, cloud_obj, cloud_note = self._load_ply_cloud(self._studio_cloud_path, [])
+            note += (" " if note and cloud_note else "") + cloud_note
+        elif self.ms_products is not None and (aligned or (res and res.info.get("local_frame"))):
+            cloud, cloud_obj, cloud_note = self._load_cloud(self.ms_products)
             note += (" " if note and cloud_note else "") + cloud_note
         self.scene_view.set_data(cams, scene_gcps, note, aligned=aligned, image_size=size, targets=targets,
-                                 cloud=cloud, mmvii_aligned=mmvii_aligned, mmvii_size=mmvii_size)
+                                 cloud=cloud, mmvii_aligned=mmvii_aligned, mmvii_size=mmvii_size,
+                                 cloud_obj=cloud_obj)
 
-    def _load_cloud(self, prods: ms.ProductsResult):
-        """(xyz, rgb) of a subsample of the dense cloud, and a note on its colours."""
-        p = prods.get("Point cloud")
-        path = p.path(prods.out_dir, "ply") if p else None
-        if path is None or not path.is_file():
-            return None, ""
+    def _load_ply_cloud(self, path: Path, bands: list[str]):
+        """((xyz, rgb), PointCloud, note) for a PLY file, cached by (path, mtime)."""
         key = (path, path.stat().st_mtime)
         if self._cloud_cache is None or self._cloud_cache[:2] != key:
             try:
                 self._cloud_cache = (*key, geodata.read_ply(path, CLOUD_POINTS))
             except (OSError, ValueError) as e:
                 self.append_log(f"Cannot read {path}: {e}")
-                return None, ""
+                return None, None, ""
         pc = self._cloud_cache[2]
-        rgb, how = geodata.cloud_colours(pc, p.info.get("bands") or [])
+        rgb, how = geodata.cloud_colours(pc, bands)
         shown = f"{len(pc.xyz):,} of {pc.total:,}" if len(pc.xyz) < pc.total else f"{pc.total:,}"
-        return (pc.xyz, rgb), f"Dense cloud: {shown} points, {how}."
+        return (pc.xyz, rgb), pc, f"Dense cloud ({path.name}): {shown} points, {how}."
+
+    def _load_cloud(self, prods: ms.ProductsResult):
+        """((xyz, rgb), PointCloud, note) of a subsample of Metashape's dense cloud."""
+        p = prods.get("Point cloud")
+        path = p.path(prods.out_dir, "ply") if p else None
+        if path is None or not path.is_file():
+            return None, None, ""
+        return self._load_ply_cloud(path, p.info.get("bands") or [])
 
     def _tab_changed(self, idx):
         if self.tabs.widget(idx) is self.scene_view:

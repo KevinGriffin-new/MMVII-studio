@@ -1,7 +1,7 @@
 """3D view (pyvista): GPS camera positions, aligned cameras drawn as frusta, coded targets, GCPs,
-and the dense point cloud of a products run.
+dense point cloud (Colors / Elevation / Classes / Confidence), 3D Region Box, and Predefined Views.
 
-A row of check boxes shows or hides each layer, like Metashape's Show Cameras / Show Markers.
+A row of check boxes shows or hides each layer, like Metashape's Show Cameras / Show Markers / Show Region.
 """
 
 from __future__ import annotations
@@ -9,17 +9,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from .map_view import BAND_COLORS
+from .. import dense as densemod
+from .. import geodata
 from ..bands import band_sort_key
+from .map_view import BAND_COLORS
 
-ALIGNED_COLOR, MMVII_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR = (
-    "#2a6fdb", "#169b75", "#ffb000", "#d62728", "#e8a400"
+ALIGNED_COLOR, MMVII_COLOR, SELECTED_COLOR, TARGET_COLOR, GCP_COLOR, REGION_COLOR = (
+    "#2a6fdb", "#169b75", "#ffb000", "#d62728", "#e8a400", "#ff6d00"
 )
 # Layer name -> shown by default
-LAYERS = {"GPS positions": True, "Aligned cameras": True, "MMVII cameras": True,
-          "Coded targets": True, "GCPs": True, "Dense cloud": True}
+LAYERS = {
+    "GPS positions": True,
+    "Aligned cameras": True,
+    "MMVII cameras": True,
+    "Coded targets": True,
+    "GCPs": True,
+    "Dense cloud": True,
+    "Region box": True,
+}
+CLOUD_MODES = ("Colors", "Elevation", "Classes", "Confidence")
 
 
 @dataclass
@@ -53,6 +63,27 @@ def frusta(cams: list[SceneCamera], size: tuple[float, float, float], depth: flo
     return pv.PolyData(np.array(pts), lines=np.array(lines))
 
 
+def region_wireframe(region: densemod.RegionBox, origin: np.ndarray):
+    """Build a 12-edge PyVista wireframe box for a 3D RegionBox shifted by ``origin``."""
+    import pyvista as pv
+    x0, x1 = region.xmin - origin[0], region.xmax - origin[0]
+    y0, y1 = region.ymin - origin[1], region.ymax - origin[1]
+    z0, z1 = region.zmin - origin[2], region.zmax - origin[2]
+    pts = np.array([
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ], dtype=float)
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    lines = []
+    for a, b in edges:
+        lines += [2, a, b]
+    return pv.PolyData(pts, lines=np.array(lines))
+
+
 def frustum_depth(centres: np.ndarray) -> float:
     """Half the median distance to the nearest other camera, so neighbouring frusta don't overlap."""
     if len(centres) < 2:
@@ -75,7 +106,10 @@ class SceneView(QWidget):
         self._actors: dict[str, list] = {name: [] for name in LAYERS}
         self._highlight = None
         self._selected: str | None = None
+        self._region: densemod.RegionBox | None = None
+        self._cloud_obj: geodata.PointCloud | None = None
         self.boxes: dict[str, QCheckBox] = {}
+
         bar = QHBoxLayout()
         bar.setContentsMargins(6, 4, 6, 0)
         bar.addWidget(QLabel("Show:"))
@@ -85,6 +119,21 @@ class SceneView(QWidget):
             cb.toggled.connect(lambda checked, name=name: self._toggle(name, checked))
             self.boxes[name] = cb
             bar.addWidget(cb)
+
+        bar.addSpacing(8)
+        bar.addWidget(QLabel("Cloud:"))
+        self.cloud_mode = QComboBox()
+        self.cloud_mode.addItems(list(CLOUD_MODES))
+        self.cloud_mode.currentTextChanged.connect(self._recolor_cloud)
+        bar.addWidget(self.cloud_mode)
+
+        bar.addSpacing(8)
+        for label, view_fn in (("Top", "top"), ("Front", "front"), ("Side", "side"), ("Reset", "reset")):
+            btn = QPushButton(label)
+            btn.setMaximumWidth(52)
+            btn.clicked.connect(lambda _=False, v=view_fn: self.set_predefined_view(v))
+            bar.addWidget(btn)
+
         bar.addStretch(1)
         self._lay.addLayout(bar)
         self.note = QLabel()
@@ -111,24 +160,81 @@ class SceneView(QWidget):
         if self._pending:
             self.set_data(*self._pending[0], **self._pending[1])
 
+    def current_region(self) -> densemod.RegionBox | None:
+        return self._region
+
+    def set_region(self, region: densemod.RegionBox | None):
+        """Update the 3D bounding Region Box (drawn as an orange wireframe cube)."""
+        self._region = region
+        self.boxes["Region box"].setEnabled(region is not None)
+        if self.plotter is None:
+            return
+        for a in self._actors["Region box"]:
+            self.plotter.remove_actor(a, render=False)
+        self._actors["Region box"].clear()
+        if region is not None:
+            mesh = region_wireframe(region, self._origin)
+            self._add("Region box", self.plotter.add_mesh(mesh, color=REGION_COLOR, line_width=2.0, reset_camera=False))
+            self._toggle("Region box", self.boxes["Region box"].isChecked(), render=True)
+        else:
+            self.plotter.render()
+
+    def set_predefined_view(self, view: str):
+        """Metashape-style predefined 3D camera views (Top / Front / Side / Reset)."""
+        p = self.plotter
+        if p is None:
+            return
+        if view == "top":
+            p.view_xy()
+        elif view == "front":
+            p.view_xz()
+        elif view == "side":
+            p.view_yz()
+        else:
+            p.view_isometric()
+        p.reset_camera()
+        p.render()
+
+    def _recolor_cloud(self):
+        if self._pending is None or self.plotter is None:
+            return
+        self.set_data(*self._pending[0], **self._pending[1])
+
     def set_data(self, cams, gcps, note: str = "", aligned: list[SceneCamera] | None = None,
                  image_size: tuple[float, float, float] | None = None, targets=None, cloud=None,
                  mmvii_aligned: list[SceneCamera] | None = None,
-                 mmvii_size: tuple[float, float, float] | None = None):
+                 mmvii_size: tuple[float, float, float] | None = None,
+                 cloud_obj: geodata.PointCloud | None = None,
+                 region: densemod.RegionBox | None = None):
         """cams: (band, x, y, z, path) GPS positions; gcps / targets: (name, x, y, z);
         aligned: Metashape's cameras; mmvii_aligned: MMVII cameras; image_size: (width, height, focal)
-        in pixels for frusta; cloud: (xyz n x 3, rgb n x 3 in 0..1) dense points."""
+        in pixels for frusta; cloud: (xyz n x 3, rgb n x 3 in 0..1) or full PointCloud via cloud_obj."""
         aligned, mmvii_aligned, targets = aligned or [], mmvii_aligned or [], targets or []
+        if isinstance(cloud, geodata.PointCloud):
+            cloud_obj = cloud
+            cloud = (cloud.xyz, cloud.rgb())
+        elif cloud_obj is not None and cloud is None:
+            cloud = (cloud_obj.xyz, cloud_obj.rgb())
+        self._cloud_obj = cloud_obj
+        if region is not None:
+            self._region = region
+        elif self._region is None and cloud is not None and len(cloud[0]):
+            self._region = densemod.RegionBox.from_points(cloud[0], pad_frac=0.03)
+
         self.note.setText(note)
-        self._pending = ((cams, gcps, note), {"aligned": aligned, "image_size": image_size, "targets": targets,
-                                              "cloud": cloud, "mmvii_aligned": mmvii_aligned,
-                                              "mmvii_size": mmvii_size})
+        self._pending = (
+            (cams, gcps, note),
+            {"aligned": aligned, "image_size": image_size, "targets": targets, "cloud": cloud,
+             "mmvii_aligned": mmvii_aligned, "mmvii_size": mmvii_size,
+             "cloud_obj": cloud_obj, "region": self._region},
+        )
         for name in LAYERS:  # disable boxes for empty layers
             n = {"GPS positions": len(cams), "Aligned cameras": len(aligned),
                  "MMVII cameras": len(mmvii_aligned), "Coded targets": len(targets), "GCPs": len(gcps),
-                 "Dense cloud": 0 if cloud is None else len(cloud[0])}[name]
+                 "Dense cloud": 0 if cloud is None else len(cloud[0]),
+                 "Region box": 1 if self._region is not None else 0}[name]
             self.boxes[name].setEnabled(n > 0)
-            self.boxes[name].setText(f"{name} ({n})" if n else name)
+            self.boxes[name].setText(f"{name} ({n})" if (n and name != "Region box") else name)
         if self.plotter is None:
             return
         p = self.plotter
@@ -149,12 +255,12 @@ class SceneView(QWidget):
         for band in sorted({c[0] for c in cams}, key=band_sort_key):
             xyz = np.array([c[1:4] for c in cams if c[0] == band], dtype=float) - o
             self._add("GPS positions", p.add_points(xyz, color=BAND_COLORS.get(band, "#555555"), point_size=8,
-                                                     render_points_as_spheres=True, label=f"GPS {band}"))
+                                                    render_points_as_spheres=True, label=f"GPS {band}"))
         if aligned:
             centres = np.array([c.xyz for c in self._cams.values()], dtype=float)
             self._depth = frustum_depth(centres)
             self._add("Aligned cameras", p.add_points(centres, color=ALIGNED_COLOR, point_size=5,
-                                                       render_points_as_spheres=True, label="Aligned cameras"))
+                                                      render_points_as_spheres=True, label="Aligned cameras"))
             mesh = frusta(list(self._cams.values()), image_size, self._depth) if image_size else None
             if mesh is not None:
                 self._add("Aligned cameras", p.add_mesh(mesh, color=ALIGNED_COLOR, line_width=1.5))
@@ -164,13 +270,27 @@ class SceneView(QWidget):
             if not aligned:
                 self._depth = depth
             self._add("MMVII cameras", p.add_points(centres, color=MMVII_COLOR, point_size=5,
-                                                     render_points_as_spheres=True, label="MMVII cameras"))
+                                                    render_points_as_spheres=True, label="MMVII cameras"))
             mesh = frusta(list(self._mmvii_cams.values()), self._mmvii_size, depth) if self._mmvii_size else None
             if mesh is not None:
                 self._add("MMVII cameras", p.add_mesh(mesh, color=MMVII_COLOR, line_width=1.5))
         if cloud is not None and len(cloud[0]):
-            self._add("Dense cloud", p.add_points(cloud[0] - o, scalars=(np.asarray(cloud[1]) * 255).astype(np.uint8),
-                                                   rgb=True, point_size=2, render_points_as_spheres=False))
+            mode = self.cloud_mode.currentText()
+            if self._cloud_obj is not None:
+                rgb01 = densemod.colorize_cloud_by_mode(self._cloud_obj, mode)
+            elif mode == "Elevation":
+                tmp_pc = geodata.PointCloud(np.asarray(cloud[0], dtype=np.float64), {}, len(cloud[0]))
+                rgb01 = densemod.colorize_cloud_by_mode(tmp_pc, "Elevation")
+            else:
+                rgb01 = np.asarray(cloud[1], dtype=np.float32)
+            self._add("Dense cloud", p.add_points(
+                cloud[0] - o, scalars=(np.clip(rgb01, 0.0, 1.0) * 255).astype(np.uint8),
+                rgb=True, point_size=2, render_points_as_spheres=False,
+            ))
+        if self._region is not None:
+            self._add("Region box", p.add_mesh(
+                region_wireframe(self._region, o), color=REGION_COLOR, line_width=2.0,
+            ))
         for layer, pts, color, size in (("Coded targets", targets, TARGET_COLOR, 12), ("GCPs", gcps, GCP_COLOR, 14)):
             if pts:
                 xyz = np.array([g[1:] for g in pts], dtype=float) - o

@@ -259,6 +259,169 @@ def _to_dtype(vals: np.ndarray, dtype) -> np.ndarray:
     return vals.astype(dtype)
 
 
+# ---------------- true-ortho occlusion, color balancing & seamline patches ----------------
+
+@dataclass(frozen=True)
+class OrthoPatch:
+    """Manual seamline patch forcing pixels inside ``polygon`` (map XY) to use ``camera_name``."""
+    polygon: tuple[tuple[float, float], ...]
+    camera_name: str
+
+    def to_dict(self) -> dict:
+        return {"polygon": [[float(x), float(y)] for x, y in self.polygon], "camera_name": self.camera_name}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "OrthoPatch":
+        return cls(
+            polygon=tuple((float(p[0]), float(p[1])) for p in d.get("polygon", [])),
+            camera_name=str(d["camera_name"]),
+        )
+
+
+def point_in_polygon(px: np.ndarray, py: np.ndarray, polygon: list[tuple[float, float]] | tuple[tuple[float, float], ...]) -> np.ndarray:
+    """Vectorized ray-casting point-in-polygon mask for map coordinates (px, py)."""
+    n = len(polygon)
+    inside = np.zeros(len(px), dtype=bool)
+    if n < 3:
+        return inside
+    x = np.asarray(px, dtype=np.float64)
+    y = np.asarray(py, dtype=np.float64)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(polygon[i][0]), float(polygon[i][1])
+        xj, yj = float(polygon[j][0]), float(polygon[j][1])
+        cross = ((yi > y) != (yj > y)) & (x < (xj - xi) * (y - yi) / ((yj - yi) if yj != yi else 1e-30) + xi)
+        inside ^= cross
+        j = i
+    return inside
+
+
+def ray_visible_over_dem(
+    dem: geodata.Raster,
+    height_offset: float,
+    px: np.ndarray,
+    py: np.ndarray,
+    pz: np.ndarray,
+    cam_centre: tuple[float, float, float],
+    *,
+    n_steps: int = 16,
+    tol: float = 0.25,
+) -> np.ndarray:
+    """Vectorized true-ortho visibility test along rays from ground (px, py, pz) to ``cam_centre``.
+
+    Returns boolean array: True where line-of-sight stays above the DEM surface (within ``tol``).
+    """
+    m = len(px)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    cx, cy, cz = float(cam_centre[0]), float(cam_centre[1]), float(cam_centre[2])
+    visible = np.ones(m, dtype=bool)
+    # Sample interior points along ray (avoiding endpoints where z_ray == z_dem)
+    ts = np.linspace(0.08, 0.92, max(2, int(n_steps)), dtype=np.float64)
+    dx, dy, dz = cx - px, cy - py, cz - pz
+    for t in ts:
+        active = np.flatnonzero(visible)
+        if active.size == 0:
+            break
+        rx = px[active] + t * dx[active]
+        ry = py[active] + t * dy[active]
+        rz = pz[active] + t * dz[active]
+        z_surf = dem.sample(rx, ry) + height_offset
+        blocked = np.isfinite(z_surf) & (z_surf > rz + tol)
+        if blocked.any():
+            visible[active[blocked]] = False
+    return visible
+
+
+def estimate_color_gains(
+    cams: list[PosedCamera],
+    frames: LocalFrames | None,
+    height,
+    image,
+    source: np.ndarray,
+    left: float,
+    top: float,
+    res: float,
+    bands: int,
+    *,
+    max_pairs: int = 400,
+    seed: int = 0,
+) -> np.ndarray:
+    """Solve regularized log-space per-camera, per-band multiplicative gains across seamlines.
+
+    Returns ``gains`` of shape ``(len(cams), bands)`` (float32, clipped to [0.5, 2.0]).
+    """
+    n_cams = len(cams)
+    gains = np.ones((n_cams, bands), dtype=np.float32)
+    if n_cams < 2:
+        return gains
+
+    h = (source[:, 1:] != source[:, :-1]) & (source[:, 1:] > 0) & (source[:, :-1] > 0)
+    v = (source[1:, :] != source[:-1, :]) & (source[1:, :] > 0) & (source[:-1, :] > 0)
+    hr, hc = np.nonzero(h)
+    vr, vc = np.nonzero(v)
+    rr, cc = np.concatenate([hr, vr]), np.concatenate([hc, vc])
+    across = np.concatenate([np.ones(len(hr), bool), np.zeros(len(vr), bool)])
+    if len(rr) == 0:
+        return gains
+
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(len(rr), min(max_pairs, len(rr)), replace=False)
+    pair_ratios: dict[tuple[int, int], list[np.ndarray]] = {}
+    for k in pick:
+        r, c = int(rr[k]), int(cc[k])
+        if across[k]:
+            a, b = int(source[r, c]) - 1, int(source[r, c + 1]) - 1
+            x0, y0 = left + (c + 1) * res, top - (r + 0.5) * res
+        else:
+            a, b = int(source[r, c]) - 1, int(source[r + 1, c]) - 1
+            x0, y0 = left + (c + 0.5) * res, top - (r + 1) * res
+        if a == b or a < 0 or b < 0:
+            continue
+        gx = np.array([x0], dtype=np.float64)
+        gy = np.array([y0], dtype=np.float64)
+        gz = np.asarray(height(gx, gy), dtype=np.float64)
+        if not np.isfinite(gz).all():
+            continue
+        p = frames.ecef(gx, gy, gz) if frames is not None else None
+        vals = []
+        for cam in (a, b):
+            u, v_c = cams[cam].to_pixels_world(gx, gy, gz, p)
+            w, hh = cams[cam].cal.width, cams[cam].cal.height
+            if not (0 <= u[0] < w and 0 <= v_c[0] < hh):
+                break
+            vals.append(resample(image(cam), u, v_c, RESAMPLING[1])[0])
+        if len(vals) == 2 and np.all(vals[0] > 1.0) and np.all(vals[1] > 1.0):
+            pair_ratios.setdefault((a, b), []).append(np.log(vals[1] / vals[0]))
+
+    if not pair_ratios:
+        return gains
+
+    # Regularized normal equations: for each pair (a, b) with median log ratio d = log(I_b / I_a),
+    # we want g_a * I_a ≈ g_b * I_b  =>  log(g_a) - log(g_b) ≈ log(I_b / I_a) = d
+    reg = 1e-2
+    A = np.eye(n_cams, dtype=np.float64) * reg
+    B = np.zeros((n_cams, bands), dtype=np.float64)
+    for (a, b), logs in pair_ratios.items():
+        d = np.median(np.vstack(logs), axis=0)
+        w_pair = float(len(logs))
+        A[a, a] += w_pair
+        A[b, b] += w_pair
+        A[a, b] -= w_pair
+        A[b, a] -= w_pair
+        B[a] += w_pair * d
+        B[b] -= w_pair * d
+
+    try:
+        log_g = np.linalg.solve(A, B)
+        # Keep geometric mean gain anchored near 1.0
+        log_g -= log_g.mean(axis=0, keepdims=True)
+        gains = np.clip(np.exp(log_g), 0.5, 2.0).astype(np.float32)
+    except np.linalg.LinAlgError:
+        pass
+    return gains
+
+
 # ---------------- the ortho ----------------
 
 @dataclass
@@ -269,6 +432,11 @@ class OrthoSettings:
     height_offset: float = 0.0  # added to DEM heights (e.g. geoid undulation, for an orthometric DEM)
     resolution: float = 0.0  # output pixel in CRS units; 0: the images' median ground sampling distance
     resampling: str = RESAMPLING[2]
+    occlusion_check: bool = False  # True-ortho DEM line-of-sight visibility check
+    occlusion_steps: int = 16
+    occlusion_tol: float = 0.25
+    color_balance: bool = False  # Per-camera radiometric gain matching across seamlines
+    patches: list[OrthoPatch] = field(default_factory=list)  # Manual Draw Patch overrides
 
 
 def _slug(label: str) -> str:
@@ -350,7 +518,15 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     cols, rows = int(np.ceil((xmax - left) / res_out)), int(np.ceil((top - ymin) / res_out))
     if rows * cols > MAX_CELLS:
         raise OrthoError(f"{cols} × {rows} pixels at {res_out:g} is too large: choose a coarser resolution")
-    log(f"Ortho grid {cols} × {rows} at {res_out:g} ({s.resampling}), {len(cams)} images")
+    mode_tags = []
+    if s.occlusion_check and dem is not None:
+        mode_tags.append("true-ortho occlusion")
+    if s.color_balance:
+        mode_tags.append("color balanced")
+    if s.patches:
+        mode_tags.append(f"{len(s.patches)} patch(es)")
+    extra_tag = f" [{', '.join(mode_tags)}]" if mode_tags else ""
+    log(f"Ortho grid {cols} × {rows} at {res_out:g} ({s.resampling}){extra_tag}, {len(cams)} images")
 
     first = read_image(cams[0].path)
     bands, dtype = first.shape[2], first.dtype
@@ -368,8 +544,11 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
             cache[k] = a.astype(dtype, copy=False)
         return cache[k]
 
+    cam_index_by_name = {c.name: i for i, c in enumerate(cams)}
     tiles = [(r0, c0) for r0 in range(0, rows, TILE) for c0 in range(0, cols, TILE)]
     centres = np.array([c.centre[:2] for c in cams])
+    use_occ = bool(s.occlusion_check and dem is not None)
+
     for t, (r0, c0) in enumerate(tiles):
         if cancelled and cancelled():
             raise OrthoError("Cancelled")
@@ -397,8 +576,34 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
             u, v = c.to_pixels_world(px, py, pz, p)
             inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
             d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
-            better = inside & (d < best)
-            best[better], choice[better], bu[better], bv[better] = d[better], k, u[better], v[better]
+            cand = inside & (d < best)
+            if use_occ and cand.any():
+                ci = np.flatnonzero(cand)
+                vis = ray_visible_over_dem(
+                    dem, s.height_offset, px[ci], py[ci], pz[ci], c.centre,
+                    n_steps=s.occlusion_steps, tol=s.occlusion_tol,
+                )
+                cand[ci[~vis]] = False
+            best[cand], choice[cand], bu[cand], bv[cand] = d[cand], k, u[cand], v[cand]
+
+        # Apply manual Draw Patch polygon overrides
+        for patch in s.patches:
+            pk = cam_index_by_name.get(patch.camera_name)
+            if pk is None:
+                continue
+            in_poly = point_in_polygon(px, py, patch.polygon)
+            if not in_poly.any():
+                continue
+            pi = np.flatnonzero(in_poly)
+            u, v = cams[pk].to_pixels_world(
+                px[pi], py[pi], pz[pi], p[:, pi] if p is not None else None,
+            )
+            ok_p = (u >= 0) & (u < cams[pk].cal.width) & (v >= 0) & (v < cams[pk].cal.height)
+            if ok_p.any():
+                sel_p = pi[ok_p]
+                choice[sel_p] = pk
+                bu[sel_p], bv[sel_p] = u[ok_p], v[ok_p]
+
         tile_out = np.zeros((len(idx), bands), dtype)
         for k in np.unique(choice[choice >= 0]):
             sel = choice == k
@@ -409,13 +614,24 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     if len(tiles) > 1:
         log("Orthorectify 100%")
 
+    def height(gx, gy):
+        return dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(np.shape(gx), ground)
+
+    gains = None
+    if s.color_balance and len(cams) >= 2:
+        log("Color balancing across seamlines…")
+        gains = estimate_color_gains(cams, frames, height, image, source, left, top, res_out, bands)
+        for k in np.unique(source[source > 0]) - 1:
+            g = gains[int(k)]
+            if np.allclose(g, 1.0, atol=1e-3):
+                continue
+            sel = source == (int(k) + 1)
+            ortho[sel] = _to_dtype(ortho[sel].astype(np.float32) * g[None, :], dtype)
+
     covered = source > 0
     out = Path(out_parent) / OUT_DIR
     out.mkdir(exist_ok=True)
     slug = _slug(s.dem_label)
-
-    def height(gx, gy):
-        return dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(np.shape(gx), ground)
 
     log("Seamline mismatch…")
     seams = seam_mismatch(cams, frames, height, image, source, left, top, res_out)
@@ -463,7 +679,13 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
                         "left": extent[0], "right": extent[1], "bottom": extent[2], "top": extent[3],
                         "dem": str(s.dem) if s.dem else None, "dem_label": s.dem_label,
                         "plane_height": None if s.dem else s.height, "height_offset": s.height_offset,
-                        "resampling": s.resampling, "seamlines": "nearest nadir (closest camera centre)",
+                        "resampling": s.resampling,
+                        "occlusion_check": use_occ,
+                        "color_balance": bool(s.color_balance),
+                        "color_gains": gains.tolist() if gains is not None else None,
+                        "patches": [pt.to_dict() for pt in s.patches],
+                        "seamlines": "nearest nadir" + (" + occlusion" if use_occ else "") + (
+                            f" + {len(s.patches)} patch(es)" if s.patches else ""),
                         "images_used": len(used), "coverage": float(covered.mean()), "seam_mismatch": seam_info,
                         "sources": [cams[k].name for k in range(len(cams))], "notes": notes}}
     result_path = out / ms.RESULT
@@ -477,6 +699,125 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     result_path.write_text(json.dumps(info, indent=1))
     log(f"Ortho on {s.dem_label}: {cols} × {rows} at {res_out:g}, {100 * covered.mean():.0f}% covered "
         f"from {len(used)} images → {out / product['files']['tif']}")
+    return read_studio(Path(out_parent))
+
+
+def apply_ortho_patch(
+    out_parent: Path,
+    product_name: str,
+    patch: OrthoPatch,
+    cams: list[PosedCamera],
+    crs: CRS,
+) -> ms.ProductsResult:
+    """Apply a single interactive ``Draw Patch`` polygon in-place to an existing Studio ortho."""
+    out = studio_dir(out_parent)
+    result_path = out / ms.RESULT
+    if not result_path.is_file():
+        raise OrthoError(f"No Studio ortho result.json found in {out}")
+    doc = json.loads(result_path.read_text(encoding="utf-8"))
+    prod = next((p for p in doc.get("products", []) if p.get("name") == product_name), None)
+    if prod is None:
+        raise OrthoError(f"Studio ortho product {product_name!r} not found")
+
+    pinfo = prod["info"]
+    sources: list[str] = pinfo.get("sources") or []
+    cam_by_name = {c.name: c for c in cams}
+    cam = cam_by_name.get(patch.camera_name)
+    if cam is None:
+        raise OrthoError(f"Patch camera {patch.camera_name!r} not found among aligned cameras")
+    src_id = (sources.index(patch.camera_name) + 1) if patch.camera_name in sources else (len(sources) + 1)
+    if patch.camera_name not in sources:
+        sources.append(patch.camera_name)
+
+    frames = LocalFrames(crs) if cam.rot_frame != "world" else None
+    cam.prepare(frames)
+
+    tif_path = out / prod["files"]["tif"]
+    src_path = out / prod["files"]["source"]
+    import tifffile
+    raw_ortho = tifffile.imread(tif_path)
+    raw_src = tifffile.imread(src_path)
+    if raw_ortho.ndim == 2:
+        raw_ortho = raw_ortho[:, :, None]
+    has_alpha = raw_ortho.shape[2] > len(pinfo.get("bands") or []) and raw_ortho.shape[2] >= 2
+    if has_alpha:
+        ortho_data = raw_ortho[:, :, :-1].copy()
+        covered = raw_ortho[:, :, -1] > 0
+    else:
+        ortho_data = raw_ortho.copy()
+        covered = raw_src > 0
+
+    rows, cols, bands = ortho_data.shape
+    left, right, bottom, top = pinfo["left"], pinfo["right"], pinfo["bottom"], pinfo["top"]
+    res_out = float(pinfo["resolution"])
+
+    # Compute tight pixel bbox of the patch polygon
+    pxs = [p[0] for p in patch.polygon]
+    pys = [p[1] for p in patch.polygon]
+    c0 = max(0, int(np.floor((min(pxs) - left) / res_out)))
+    c1 = min(cols, int(np.ceil((max(pxs) - left) / res_out)))
+    r0 = max(0, int(np.floor((top - max(pys)) / res_out)))
+    r1 = min(rows, int(np.ceil((top - min(pys)) / res_out)))
+    if c0 >= c1 or r0 >= r1:
+        return read_studio(Path(out_parent))
+
+    xs = left + (np.arange(c0, c1) + 0.5) * res_out
+    ys = top - (np.arange(r0, r1) + 0.5) * res_out
+    gx, gy = np.meshgrid(xs, ys)
+    gx_f, gy_f = gx.ravel(), gy.ravel()
+    in_poly = point_in_polygon(gx_f, gy_f, patch.polygon)
+    if not in_poly.any():
+        return read_studio(Path(out_parent))
+
+    dem_p = pinfo.get("dem")
+    h_off = float(pinfo.get("height_offset") or 0.0)
+    if dem_p and Path(dem_p).is_file():
+        dem = geodata.read_geotiff(Path(dem_p), geodata.DEM_NODATA, max_pixels=DEM_MAX_PIXELS)
+        gz = dem.sample(gx_f[in_poly], gy_f[in_poly]) + h_off
+    else:
+        gz = np.full(int(in_poly.sum()), float(pinfo.get("plane_height") or 0.0), dtype=np.float64)
+
+    ok_z = np.isfinite(gz)
+    sel_poly = np.flatnonzero(in_poly)[ok_z]
+    if sel_poly.size == 0:
+        return read_studio(Path(out_parent))
+
+    px_s, py_s, pz_s = gx_f[sel_poly], gy_f[sel_poly], gz[ok_z]
+    p_ecef = frames.ecef(px_s, py_s, pz_s) if frames is not None else None
+    u, v = cam.to_pixels_world(px_s, py_s, pz_s, p_ecef)
+    in_im = (u >= 0) & (u < cam.cal.width) & (v >= 0) & (v < cam.cal.height)
+    if not in_im.any():
+        raise OrthoError(f"Camera {patch.camera_name!r} does not cover the drawn patch polygon.")
+
+    sel_final = sel_poly[in_im]
+    img_arr = read_image(cam.path).astype(ortho_data.dtype, copy=False)
+    vals = resample(img_arr, u[in_im], v[in_im], pinfo.get("resampling") or RESAMPLING[1])
+    gains = pinfo.get("color_gains")
+    if gains and (src_id - 1) < len(gains):
+        vals = vals * np.asarray(gains[src_id - 1], dtype=np.float32)[None, :]
+    rr, cc = np.divmod(sel_final, c1 - c0)
+    ortho_data[r0 + rr, c0 + cc] = _to_dtype(vals, ortho_data.dtype)
+    raw_src[r0 + rr, c0 + cc] = src_id
+    covered[r0 + rr, c0 + cc] = True
+
+    extent = (left, right, bottom, top)
+    hcrs = horizontal(crs)
+    epsg = hcrs.to_epsg()
+    vert = next((c.to_epsg() for c in crs.sub_crs_list if c.is_vertical), None) if crs.is_compound else None
+    geodata.write_geotiff(tif_path, ortho_data, extent, epsg, vert, alpha=covered)
+    step = max(1, int(np.ceil(max(rows, cols) / PREVIEW_SIZE)))
+    pv, pa = ortho_data[::step, ::step], covered[::step, ::step]
+    pv_ext = (left, left + pv.shape[1] * step * res_out, top - pv.shape[0] * step * res_out, top)
+    geodata.write_geotiff(out / prod["files"]["preview"], pv, pv_ext, epsg, vert, alpha=pa)
+    geodata.write_geotiff(src_path, raw_src, extent, epsg, vert)
+    geodata.write_geotiff(out / prod["files"]["source_preview"], raw_src[::step, ::step], pv_ext, epsg, vert)
+
+    patches = list(pinfo.get("patches") or [])
+    patches.append(patch.to_dict())
+    pinfo["patches"] = patches
+    pinfo["sources"] = sources
+    pinfo["coverage"] = float(covered.mean())
+    result_path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     return read_studio(Path(out_parent))
 
 
