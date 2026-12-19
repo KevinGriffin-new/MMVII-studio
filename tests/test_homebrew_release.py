@@ -189,3 +189,28 @@ def test_macos_signing_assets_and_release_workflow():
         "macos-latest",
     ):
         assert required in text
+
+
+def test_rtklib_formula_and_pyproject_license():
+    import re
+    import tomllib
+
+    # Verify PEP 639 SPDX string license in pyproject.toml (no deprecated table)
+    pyproj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproj["project"]["license"] == "CECILL-B"
+    assert "LICENSE.md" in pyproj["project"]["license-files"]
+
+    # Verify Formula/rtklib.rb
+    rtk_rb = ROOT / "Formula" / "rtklib.rb"
+    assert rtk_rb.is_file()
+    txt = rtk_rb.read_text(encoding="utf-8")
+    assert "class Rtklib < Formula" in txt
+    assert "https://github.com/rtklibexplorer/RTKLIB/archive/refs/tags/v2.5.1.tar.gz" in txt
+    assert re.search(r'sha256 "[0-9a-f]{64}"', txt)
+    assert "-D_DARWIN_C_SOURCE" in txt
+    assert 'bin.install "rnx2rtkp"' in txt
+    assert 'bin.install "convbin"' in txt
+    if shutil.which("ruby"):
+        proc = subprocess.run(["ruby", "-c", str(rtk_rb)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+

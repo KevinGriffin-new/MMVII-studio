@@ -227,11 +227,36 @@ flowchart TB
 
 ## 7. Phased Implementation Roadmap (Feature-Branch PRs into `main`)
 
-| Phase | Suggested PR Branch | Key Deliverables |
-|---|---|---|
-| **Phase 2** | `feat/mmvii-ori-calib` | `mmvii_ori.py` full pose reader/writer; bidirectional MMVII ↔ Metashape calibration converter in `lens.py`; consume MMVII orientations directly in `scene_view.py`, `lens_view.py`, and `ortho.py`; schema-validated orientation & BA fixtures |
-| **Phase 3a** | `feat/metashape-ui-shell` | 9-menu bar + 5 default docks (`Workspace` chunks tree, unified `Reference` pane with Source/Errors/Estimated/Variance & Control/Check toggles, `Photos` thumbnail dock with filters, `Jobs` queue backed by `mmvii.run_job`) |
-| **Phase 3b** | `feat/photo-viewer-markers` | Zoomable **Photo Viewer** (`PgUp/PgDown`, `Tab/Shift+Tab`, green/blue/gray flags → `MMVII ImportMesImGCP`, mask tools); `Clean Tie Points` dialog |
-| **Phase 4** | `feat/targets-and-multispectral` | Native coded targets (`CodedTargetCircExtract` + AprilTags) & scale bars (`ImportOBS` + `TopoDirIn`); multispectral rig extrinsics (`BlockInstrInitCam`); native reflectance calibration (panel + DLS + vignette) |
-| **Phase 5** | `feat/dense-dem-true-ortho` | Explicit Dense MVS provider; 3D region box, point selection & confidence/class views; PDAL ground classification (DSM/DTM) + `gdal_contour`; upgrade `ortho.py` with occlusion, color balancing, tiled GeoTIFF 2D viewer, Slope/Aspect, and `Draw Patch` seamline editing |
-| **Phase 6** | `feat/mesh-batch-scripting` | OpenMVS mesh + texture; 2D/3D shapes, elevation profile & stockpile volume; `Batch Process` pipeline runner; `studio_api` Python console & `-r script.py`; full PDF Processing Report |
+| Phase | Branch / Release | Status | Key Deliverables |
+|---|---|---|---|
+| **Phase 2** | `feat/mmvii-ori-calib` | Merged | `mmvii_ori.py` full pose reader/writer; bidirectional MMVII ↔ Metashape calibration converter in `lens.py`; consume MMVII orientations directly in `scene_view.py`, `lens_view.py`, and `ortho.py` |
+| **Phase 3a** | `feat/metashape-ui-shell` | Merged | 9-menu bar + 5 default docks (`Workspace`, unified `Reference` pane, `Photos` dock, `Jobs` queue backed by `mmvii.run_job`) |
+| **Phase 3b** | `feat/photo-viewer-markers` | Merged | Zoomable **Photo Viewer** (`PgUp/PgDown`, `Tab/Shift+Tab`, green/blue/gray flags → `MMVII ImportMesImGCP`); `Clean Tie Points` dialog; Native SfM pipeline |
+| **Phase 4** | `feat/targets-and-multispectral` | Merged | Native coded targets (`CodedTargetCircExtract` + AprilTags) & scale bars (`ImportOBS` + `TopoDirIn`); multispectral rig extrinsics (`BlockInstrInitCam`); native reflectance calibration (panel + DLS + vignette) |
+| **Phase 5** | `feat/dense-dem-true-ortho` | Merged (`v0.1.0+`) | Dense MVS providers; 3D region box & cloud modes; PDAL/NumPy ground classification; DSM/DTM + GeoJSON/DXF contours; True-Ortho occlusion & color balancing, Slope/Aspect, and `Draw Patch` seamlines |
+| **Phase 6** | `feat/mesh-batch-scripting` | Merged (`v0.1.0+`) | 2.5D DEM surface mesh (OBJ+MTL+texture) & OpenMVS commands; 2D/3D shapes, elevation profile & stockpile volume; `Batch Process` runner; `studio_api` Python console & `-r script.py`; 4-page PDF Processing Report |
+| **Phase 7** | `feat/multispectral-ortho` + PRs #24–#26 | Merged (`v0.1.6`) | Full multi-band multispectral rig orthomosaic + `NDVI`/`NDRE`/`GNDVI`; No-GPS / `LOCAL` EngineeringCRS + demo generators & tutorials; MCP Server Tier 1 + Tier 2 (24 JSON-RPC tools); Phase 5–7 CI benchmarks & hot-path acceleration (`3.2×` ortho, `3.0×` MS ortho, `2.6×` PMF); signed/notarized macOS DMG & Homebrew Tap |
+
+---
+
+## 8. Agisoft Official Sample Data Parity Matrix (10 Dataset Types)
+
+Tracking end-to-end coverage against every official dataset published on [Agisoft Metashape Sample Data](https://www.agisoft.com/downloads/sample-data/):
+
+| # | Agisoft Sample Dataset | Status (`v0.1.6`) | What Works Today | Remaining Gap / Next Phase |
+|---|---|---|---|---|
+| 1 | **Coded targets** (6 imgs, 3 targets) | **Ready** | No-GPS `LOCAL` metric frame, MMVII coded-target detection, `MarkerStore`, scale bars | Verify end-to-end against the real sample archive |
+| 2 | **Aerial images (with GCPs + camera CSV + GNSS offset)** | **Nearly ready** | Aerial SfM, GCP import/pinning, DSM/DTM, contours, True-Ortho, ASPRS 2024 QC | **Phase 8A:** Import external Camera Reference CSV (X/Y/Z + Y/P/R) and GNSS antenna lever-arm offset |
+| 3 | **Building** (50 terrestrial facade imgs, 3D model + planar ortho) | **Partial** | No-GPS `LOCAL` frame, terrestrial SfM, dense cloud, 3D viewer | **Phase 8B:** Planar / vertical-facade orthomosaic projection (`XZ`/`YZ`/3-point plane in `ortho.py`) + **Phase 9** arbitrary-topology 3D mesh |
+| 4 | **Witcher** (239 turntable imgs + background image for masks) | **Partial** | No-GPS `LOCAL` frame, close-range alignment | **Phase 8A:** Image Masks (automatic background-difference masking + mask editor/storage applied to tie-point matching & ortho) |
+| 5 | **Interior** (391 terrestrial interior imgs) | **Partial** | No-GPS `LOCAL` frame, SfM, OpenMVS/COLMAP dense MVS | **Phase 9:** Full arbitrary-topology 3D surface mesh & texturing (OpenMVS `ReconstructMesh`/`TextureMesh` or Poisson 3D reconstruction beyond 2.5D DEM heightfield) |
+| 6 | **Terrestrial LiDAR** (9 E57 scans + panoramas) | **MMVII backend exists** | MMVII C++ compiles `libE57Format` and includes `ImportTLS` + `Bundle_LidarPhotogra` | **Phase 8C:** Studio E57 reader/preview, `ImportTLS` UI/CLI wrapper, and joint TLS + photogrammetry bundle adjustment |
+| 7 | **Aerial LiDAR** (148M pts + trajectory) | **Planned** | PLY viewer, PDAL/NumPy ground class, DSM/DTM | **Phase 9:** LAS/LAZ ingest (`laspy`/PDAL), out-of-core decimation/LOD for 100M+ point clouds, and SBET/ASCII trajectory import |
+| 8 | **Depth images** (29 iPad Pro RGB-D imgs) | **Planned** | RGB ingest & SfM | **Phase 10:** Extract embedded Apple HEIC/JPEG auxiliary depth maps (or paired 16-bit depth PNGs) and fuse RGB-D depth into dense clouds |
+| 9 | **Spherical panorama** (73 single-station imgs) | **Planned** | — | **Phase 10:** Single-station pure-rotation (3-DOF) camera solver and equirectangular 360° panorama stitching/blending |
+| 10 | **Spherical panoramas** (9 equirectangular 360° interior panos) | **Planned** | — | **Phase 10:** Spherical/equirectangular camera model (`lon/lat` rays) for alignment, tie points, and 360° Photo Viewer |
+
+### Platform & Packaging Track
+- **macOS Apple Silicon (`arm64`):** Signed & notarized Briefcase `.dmg` (Cask) + offline wheelhouse (Formula) live in `v0.1.6`, plus `Formula/rtklib.rb` (`RTKLIB-EX v2.5.1`).
+- **macOS Intel (`x86_64`, Big Sur 11.7+):** Verified `227 passed` on macOS 11.7.11 with `PySide6-Essentials<6.8`, `vtk<9.4`, `pyproj<3.8`; next step is validating native MMVII C++ + `rnx2rtkp` on `x86_64` Big Sur and adding optional `on_intel` macOS wheelhouse/DMG packaging.
+
