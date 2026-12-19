@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QLabel, QVBoxLayout)
+                               QFormLayout, QLabel, QLineEdit, QVBoxLayout)
 
 from .. import ortho
 
@@ -15,13 +15,16 @@ PLANE = "Level plane (no DEM: rectification only)"
 
 
 class OrthoDialog(QDialog):
-    def __init__(self, label: str, dems: list[tuple[str, Path]], units: str, start_dir: Path, parent=None):
+    def __init__(self, label: str, dems: list[tuple[str, Path]], units: str, start_dir: Path, parent=None,
+                 *, bands: list[str] | None = None, has_reflectance: bool = False):
         """dems: (name, GeoTIFF) of the elevation models at hand, e.g. Studio / Metashape DSM and DTM."""
         super().__init__(parent)
         self.setWindowTitle("Ortho ▸ Orthorectify")
         self.dems = dict(dems)
         self.start_dir = start_dir
         self.other: Path | None = None
+        ms_bands = [b for b in (bands or []) if b != "RGB"]
+        self._has_ms = len(ms_bands) >= 2
         d = ortho.OrthoSettings()
         self.dem = QComboBox()
         self.dem.addItems(list(self.dems) + [OTHER, PLANE])
@@ -41,6 +44,28 @@ class OrthoDialog(QDialog):
         self.cb_color_balance = QCheckBox("Color balancing across seamlines (per-camera gain)")
         self.cb_color_balance.setChecked(d.color_balance)
 
+        self.cb_multispectral = QCheckBox(
+            f"Multispectral rig — orthorectify all {len(ms_bands)} bands ({', '.join(ms_bands)}) on shared seamlines"
+            if self._has_ms else "Multispectral rig (requires ≥2 spectral bands)"
+        )
+        self.cb_multispectral.setChecked(self._has_ms)
+        self.cb_multispectral.setEnabled(self._has_ms)
+        self.cb_multispectral.toggled.connect(self._update)
+
+        self.cb_use_reflectance = QCheckBox("Use calibrated reflectance TIFFs (Studio-Reflectance/)")
+        self.cb_use_reflectance.setChecked(self._has_ms and has_reflectance)
+        self.cb_use_reflectance.setEnabled(self._has_ms)
+
+        default_indices: list[str] = []
+        if {"NIR", "Red"} <= set(ms_bands):
+            default_indices.append("NDVI")
+        if {"NIR", "RedEdge"} <= set(ms_bands):
+            default_indices.append("NDRE")
+        if {"NIR", "Green"} <= set(ms_bands):
+            default_indices.append("GNDVI")
+        self.indices_edit = QLineEdit(", ".join(default_indices))
+        self.indices_edit.setPlaceholderText("e.g. NDVI, NDRE, GNDVI, SAVI, or Custom=(NIR-Red)/(NIR+Red)")
+
         form = QFormLayout()
         form.addRow("Elevation model", self.dem)
         form.addRow("", self.dem_note)
@@ -50,6 +75,10 @@ class OrthoDialog(QDialog):
         form.addRow("Resampling", self.resampling)
         form.addRow("True-Ortho", self.cb_occlusion)
         form.addRow("Radiometry", self.cb_color_balance)
+        if self._has_ms:
+            form.addRow("Multispectral", self.cb_multispectral)
+            form.addRow("Reflectance", self.cb_use_reflectance)
+            form.addRow("Spectral indices", self.indices_edit)
         form.addRow("Seamlines", QLabel("Nearest nadir (editable afterward via Products ▸ Draw Patch)"))
         about = QLabel(
             f"Projects every ground cell of the elevation model into the {label} images with their poses "
@@ -82,6 +111,9 @@ class OrthoDialog(QDialog):
         self.height.setEnabled(plane)
         self.offset.setEnabled(not plane)
         self.cb_occlusion.setEnabled(not plane)
+        ms_on = self._has_ms and self.cb_multispectral.isChecked()
+        self.cb_use_reflectance.setEnabled(ms_on)
+        self.indices_edit.setEnabled(ms_on)
         path = self._dem_path()
         self.dem_note.setText(str(path) if path else ("Relief displacement is not corrected"
                                                       if plane else "Choose a GeoTIFF"))
@@ -102,6 +134,8 @@ class OrthoDialog(QDialog):
         choice = self.dem.currentText()
         plane = choice == PLANE
         label = "plane" if plane else (self.other.stem if choice == OTHER and self.other else choice)
+        ms_on = self._has_ms and self.cb_multispectral.isChecked()
+        idxs = tuple(t.strip() for t in self.indices_edit.text().split(",") if t.strip()) if ms_on else ()
         return ortho.OrthoSettings(
             dem=None if plane else self._dem_path(),
             dem_label=label,
@@ -111,4 +145,7 @@ class OrthoDialog(QDialog):
             resampling=self.resampling.currentText(),
             occlusion_check=(not plane) and self.cb_occlusion.isChecked(),
             color_balance=self.cb_color_balance.isChecked(),
+            multispectral=ms_on,
+            use_reflectance=ms_on and self.cb_use_reflectance.isChecked(),
+            spectral_indices=idxs,
         )

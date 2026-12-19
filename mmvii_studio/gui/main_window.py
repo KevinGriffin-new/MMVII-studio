@@ -1752,15 +1752,21 @@ class MainWindow(QMainWindow):
         elif use_mmvii:
             ori = self.mmvii_ori
             label = f"MMVII {ori.name}"
-            dlg = OrthoDialog(label, dems, self._units(), self.project.root, self)
+            proj_bands = sorted({im.band for im in self.project.images if im.band}) if self.project else []
+            has_refl = (self.project.root / "Studio-Reflectance").is_dir() if self.project else False
+            dlg = OrthoDialog(
+                label, dems, self._units(), self.project.root, self,
+                bands=proj_bands, has_reflectance=has_refl,
+            )
             if not dlg.exec():
                 return
             s = dlg.settings()
             self.append_log(f"Ortho: orthorectifying {label} images on {s.dem_label}…")
             imgs = [im.path for im in self.project.images] if self.project else []
+            img_infos = list(self.project.images) if self.project else []
             self._start_metashape(
                 AlignWorker(orthomod.orthorectify_mmvii, ori_dir=ori.folder, root=self.project.root,
-                            crs=self.project.effective_crs(), settings=s, image_paths=imgs),
+                            crs=self.project.effective_crs(), settings=s, image_paths=imgs, images=img_infos),
                 self._ortho_done, "Ortho",
             )
 

@@ -115,8 +115,11 @@ The output goes to `Metashape-Reference/<band>/Studio-Ortho/`:
 
 The Products tab shows these orthos next to Metashape's, with *Seamlines*, *Source image per
 cell*, and interactive *Draw Patch* views. Supports both MMVII and Metashape orientations,
-optional DEM occlusion checks (true-ortho), and per-camera radiometric colour balancing. Not yet
-supported: the slave bands of a multispectral rig (only the master band is used).
+optional DEM occlusion checks (true-ortho), per-camera radiometric colour balancing, and **full
+multi-band multispectral rig orthomosaics** (projecting all slave bands onto shared master
+seamlines using solved poses or rigid lever-arm/boresight extrinsics, optional calibrated 16-bit
+reflectance substitution from `Studio-Reflectance/`, and automatic `NDVI`, `NDRE`, `GNDVI`, `SAVI`,
+or custom band-math index GeoTIFFs).
 
 ## PPK geotags (DJI MRK + .pos)
 

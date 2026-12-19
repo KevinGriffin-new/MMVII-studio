@@ -177,6 +177,37 @@ def _rot_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
     return (math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
 
 
+def euler_xyz_deg_to_rot(roll_deg: float, pitch_deg: float, yaw_deg: float) -> np.ndarray:
+    """Inverse of :func:`_rot_to_euler_xyz_deg`: ``R = Rz(yaw) @ Ry(pitch) @ Rx(roll)``."""
+    rx, ry, rz = math.radians(roll_deg), math.radians(pitch_deg), math.radians(yaw_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return Rz @ Ry @ Rx
+
+
+def slave_pose_from_master(
+    master_center: tuple[float, float, float] | np.ndarray,
+    master_rot: np.ndarray,
+    extrinsics: SlaveExtrinsics,
+) -> tuple[tuple[float, float, float], np.ndarray]:
+    """Compute slave camera world pose ``(C_s, R_s)`` from master pose and rigid ``extrinsics``.
+
+    Exact inverse of :func:`estimate_rig_extrinsics`:
+      ``C_s = C_m + R_m @ lever_arm_m`` and ``R_s = R_m @ R_ms``.
+    """
+    Cm = np.asarray(master_center, dtype=np.float64)
+    Rm = np.asarray(master_rot, dtype=np.float64)
+    t_ms = np.asarray(extrinsics.lever_arm_m, dtype=np.float64)
+    R_ms = euler_xyz_deg_to_rot(*extrinsics.boresight_deg)
+    Cs = Cm + Rm @ t_ms
+    Rs = Rm @ R_ms
+    return ((float(Cs[0]), float(Cs[1]), float(Cs[2])), Rs)
+
+
 def _mean_rotation(rotations: list[np.ndarray]) -> np.ndarray:
     """Chordal L2 mean rotation via SVD projection onto SO(3)."""
     M = np.sum(rotations, axis=0)
