@@ -51,6 +51,7 @@ from .mmvii_dialog import ExecutableDialog, MMVIIWorker
 from .ortho_dialog import OrthoDialog
 from .phase6_dialogs import (BatchProcessDialog, BuildMeshDialog,
                              GenerateReportDialog, ShapesMeasureDialog)
+from .phase8_dialogs import GenerateMasksDialog, ImportCameraRefDialog
 from .photo_view import MarkerOverlay, PhotoView
 from .photos_dock import PhotosPane
 from .ppk_dialog import PPKDialog
@@ -278,7 +279,9 @@ class MainWindow(QMainWindow):
         imp = m.addMenu("&Import")
         self.act_scan = self._action(imp, "&Scan images", self.scan_images, "Ctrl+I")
         self.act_gcp = self._action(imp, "&Ground control points…", self.import_gcps, "Ctrl+G")
+        self.act_cam_ref = self._action(imp, "&Camera reference CSV (with GNSS offset)…", self.import_camera_reference)
         self.act_ppk = self._action(imp, "&PPK geotags (DJI MRK + .pos)…", self.import_ppk)
+        self.act_gen_masks = self._action(imp, "Generate &Masks from background…", self.generate_background_masks)
         imp.addSeparator()
         self.act_raw = self._action(imp, "Extract raw colour &bands…", self.extract_raw_bands)
         self.act_braw = self._action(imp, "BRAW camera &motion…", self.import_braw_motion)
@@ -477,7 +480,8 @@ class MainWindow(QMainWindow):
     def _update_actions(self):
         has = self.project is not None
         native = self.native_worker is not None
-        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_ppk, self.act_native_load_ori,
+        for a in (self.act_crs, self.act_scan, self.act_gcp, self.act_cam_ref, self.act_ppk,
+                  self.act_gen_masks, self.act_native_load_ori,
                   self.act_analyze_quality, self.act_import_tiepoints, self.act_native_align,
                   self.act_detect_targets, self.act_print_targets, self.act_scalebars,
                   self.act_rig_calib, self.act_calibrate_reflectance,
@@ -2366,3 +2370,65 @@ class MainWindow(QMainWindow):
         self.photos_pane.select_image(path)
         self.map_view.select(path)
         self.scene_view.select(path)
+
+    def import_camera_reference(self):
+        if not self.project:
+            return
+        from .. import camera_ref as camrefmod
+        p = self.project
+        if not p.images:
+            QMessageBox.information(self, "Import Camera Reference CSV", "Scan project images first.")
+            return
+        eff = p.effective_crs()
+        default_crs = f"EPSG:{eff.to_epsg()}" if eff.to_epsg() else "EPSG:4326"
+        dlg = ImportCameraRefDialog(p.root, default_crs=default_crs, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        csv_p = dlg.csv_path()
+        if csv_p is None or not csv_p.is_file():
+            QMessageBox.information(self, "Import Camera Reference CSV", "Select an existing CSV/TXT file.")
+            return
+        try:
+            refs, warns = camrefmod.read_camera_csv(csv_p)
+            summary = camrefmod.apply_camera_refs_to_project(
+                p, refs, src_crs=dlg.src_crs(), gnss_offset=dlg.gnss_offset(), save=True,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Import Camera Reference CSV", str(e))
+            return
+        self.append_log(
+            f"Camera reference CSV ({csv_p.name}): matched {summary.matched}/{len(p.images)} images "
+            f"(CRS={summary.src_crs}, GNSS offset=({summary.gnss_offset.dx_m:.3f}, "
+            f"{summary.gnss_offset.dy_m:.3f}, {summary.gnss_offset.dz_m:.3f}) m)"
+            + (f"; {len(warns)} warning(s)" if warns else "")
+        )
+        self.refresh_views()
+
+    def generate_background_masks(self):
+        if not self.project:
+            return
+        from .. import masks as masksmod
+        p = self.project
+        if not p.images:
+            QMessageBox.information(self, "Generate Masks", "Scan project images first.")
+            return
+        dlg = GenerateMasksDialog(p.root, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        bg_p = dlg.background_path()
+        if bg_p is None or not bg_p.is_file():
+            QMessageBox.information(self, "Generate Masks", "Select a valid blank background photo.")
+            return
+        try:
+            stats = masksmod.generate_masks_from_background_batch(
+                p.root, [im.path for im in p.images], bg_p, dlg.config(),
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Generate Masks", str(e))
+            return
+        mean_pct = (sum(s.valid_pct for s in stats) / len(stats)) if stats else 0.0
+        self.append_log(
+            f"Generated {len(stats)} background mask(s) in {masksmod.MASKS_DIR}/ "
+            f"(mean foreground {mean_pct:.1f}%)"
+        )
+

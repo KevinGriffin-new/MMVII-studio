@@ -59,6 +59,11 @@ class ImageInfo:
     cfa_pattern: str = ""  # colour filter array, e.g. "RGGB", for raw files
     quality: float | None = None  # estimated sharpness score (Metashape-style 0..1+)
     enabled: bool = True  # whether the photo is active for alignment/reconstruction
+    yaw: float | None = None  # camera reference yaw / heading (degrees, clockwise from north)
+    pitch: float | None = None  # camera reference pitch (degrees)
+    roll: float | None = None  # camera reference roll (degrees)
+    sigma_xy: float | None = None  # horizontal camera position accuracy (m)
+    sigma_z: float | None = None  # vertical camera position accuracy (m)
 
     @property
     def has_gps(self) -> bool:
