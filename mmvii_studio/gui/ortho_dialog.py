@@ -66,7 +66,13 @@ class OrthoDialog(QDialog):
         self.indices_edit = QLineEdit(", ".join(default_indices))
         self.indices_edit.setPlaceholderText("e.g. NDVI, NDRE, GNDVI, SAVI, or Custom=(NIR-Red)/(NIR+Red)")
 
+        self.plane_combo = QComboBox()
+        for key, title in ortho.PLANAR_PRESETS:
+            self.plane_combo.addItem(title, key)
+        self.plane_combo.currentIndexChanged.connect(self._update)
+
         form = QFormLayout()
+        form.addRow("Projection plane", self.plane_combo)
         form.addRow("Elevation model", self.dem)
         form.addRow("", self.dem_note)
         form.addRow("Add to DEM heights", self.offset)
@@ -81,10 +87,10 @@ class OrthoDialog(QDialog):
             form.addRow("Spectral indices", self.indices_edit)
         form.addRow("Seamlines", QLabel("Nearest nadir (editable afterward via Products ▸ Draw Patch)"))
         about = QLabel(
-            f"Projects every ground cell of the elevation model into the {label} images with their poses "
-            "and calibration, and resamples the nearest-nadir visible image there. Enable True-ortho occlusion "
-            "check on a DSM to avoid double-mapped walls and trees; enable Color balancing to equalize exposure "
-            "differences across flight lines.")
+            f"Projects every ground cell of the elevation model (or a vertical/angled facade plane) into the {label} "
+            "images with their poses and calibration, and resamples the nearest-nadir visible image there. Enable "
+            "True-ortho occlusion check on a DSM to avoid double-mapped walls and trees; enable Color balancing to "
+            "equalize exposure differences across flight lines.")
         about.setWordWrap(True)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -106,20 +112,28 @@ class OrthoDialog(QDialog):
         self._update()
 
     def _update(self):
+        plane_key = str(self.plane_combo.currentData() or "top_xy")
+        is_facade = plane_key != "top_xy"
         choice = self.dem.currentText()
-        plane = choice == PLANE
+        plane = (choice == PLANE) or is_facade
+        self.dem.setEnabled(not is_facade)
         self.height.setEnabled(plane)
         self.offset.setEnabled(not plane)
         self.cb_occlusion.setEnabled(not plane)
-        ms_on = self._has_ms and self.cb_multispectral.isChecked()
+        ms_on = (not is_facade) and self._has_ms and self.cb_multispectral.isChecked()
+        self.cb_multispectral.setEnabled(self._has_ms and not is_facade)
         self.cb_use_reflectance.setEnabled(ms_on)
         self.indices_edit.setEnabled(ms_on)
         path = self._dem_path()
-        self.dem_note.setText(str(path) if path else ("Relief displacement is not corrected"
-                                                      if plane else "Choose a GeoTIFF"))
+        if is_facade:
+            self.dem_note.setText(f"Planar facade projection ({self.plane_combo.currentText()}); relief depth auto-built if a dense PLY is loaded.")
+        else:
+            self.dem_note.setText(str(path) if path else ("Relief displacement is not corrected"
+                                                          if plane else "Choose a GeoTIFF"))
 
     def accept(self):
-        if self.dem.currentText() != PLANE and self._dem_path() is None:
+        plane_key = str(self.plane_combo.currentData() or "top_xy")
+        if plane_key == "top_xy" and self.dem.currentText() != PLANE and self._dem_path() is None:
             self._dem_chosen()
             return
         super().accept()
@@ -131,10 +145,15 @@ class OrthoDialog(QDialog):
         return self.dems.get(choice)
 
     def settings(self) -> ortho.OrthoSettings:
+        plane_key = str(self.plane_combo.currentData() or "top_xy")
+        is_facade = plane_key != "top_xy"
         choice = self.dem.currentText()
-        plane = choice == PLANE
-        label = "plane" if plane else (self.other.stem if choice == OTHER and self.other else choice)
-        ms_on = self._has_ms and self.cb_multispectral.isChecked()
+        plane = (choice == PLANE) or is_facade
+        if is_facade:
+            label = f"planar_{plane_key}"
+        else:
+            label = "plane" if plane else (self.other.stem if choice == OTHER and self.other else choice)
+        ms_on = (not is_facade) and self._has_ms and self.cb_multispectral.isChecked()
         idxs = tuple(t.strip() for t in self.indices_edit.text().split(",") if t.strip()) if ms_on else ()
         return ortho.OrthoSettings(
             dem=None if plane else self._dem_path(),
@@ -148,4 +167,5 @@ class OrthoDialog(QDialog):
             multispectral=ms_on,
             use_reflectance=ms_on and self.cb_use_reflectance.isChecked(),
             spectral_indices=idxs,
+            projection_plane=plane_key,
         )
