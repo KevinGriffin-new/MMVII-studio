@@ -1128,6 +1128,28 @@ def _tool_generate_pdf_report(args: dict[str, Any], _jobs: JobManager) -> dict[s
     return reportmod.generate_pdf_report(root, out_pdf, opt)
 
 
+def _tool_suggest_workflow(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import wizard as wizmod
+
+    root = _req_dir(args)
+    max_scan = max(1, int(args.get("max_scan", 120)))
+    rec = wizmod.classify_project_folder(root, max_scan=max_scan)
+    override = str(args.get("workflow_override", "")).strip()
+    if override:
+        rec = wizmod.build_recommendation_for_workflow(
+            override, rec.scan, confidence="user-selected", signals=rec.signals,
+        )
+    if bool(args.get("apply_setup", False)):
+        wizmod.apply_wizard_setup(
+            root,
+            rec,
+            apply_crs=bool(args.get("apply_crs", True)),
+            save_batch_plan=bool(args.get("save_batch_plan", False)),
+            scan_images=False,
+        )
+    return rec.to_dict()
+
+
 # ---------------- Tool Registry (Schemas + Dispatch) ----------------
 
 TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], dict[str, Any]]]] = [
@@ -1585,6 +1607,25 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
             },
         },
         _tool_generate_pdf_report,
+    ),
+    (
+        {
+            "name": "suggest_workflow",
+            "description": "Inspect photo EXIF/XMP metadata and companion files (.csv, .MRK, RINEX, .e57, .las/.laz, .ply, blank background photo) to classify the photogrammetry/LiDAR shoot and return recommended CRS, ordered steps, and a tailored BatchPlan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string", "description": "Folder containing photos or scans to classify."},
+                    "max_scan": {"type": "integer", "description": "Max images to sample for metadata inspection (default 120)."},
+                    "workflow_override": {"type": "string", "description": "Optional explicit workflow_id to generate steps/plan for instead of auto-detection."},
+                    "apply_setup": {"type": "boolean", "description": "If true, persist recommended CRS (and optional batch_plan.json) into project_dir (default false)."},
+                    "apply_crs": {"type": "boolean", "description": "With apply_setup=true, write recommended CRS to studio.json (default true)."},
+                    "save_batch_plan": {"type": "boolean", "description": "With apply_setup=true, write suggested batch_plan.json into project_dir (default false)."},
+                },
+                "required": ["project_dir"],
+            },
+        },
+        _tool_suggest_workflow,
     ),
 ]
 

@@ -25,7 +25,7 @@ python -m mmvii_studio --mcp
 }
 ```
 
-## Available Tools (24)
+## Available Tools (25)
 
 ### Tier 1 — Diagnostics, Inspection, QC, Reflectance & MMVII Jobs
 | Tool | Purpose |
@@ -58,6 +58,7 @@ python -m mmvii_studio --mcp
 | `manage_shapes` | List, add, remove, or export (`export_geojson`, `export_dxf`) persistent project shapes |
 | `run_batch_plan` | Run a multi-step `BatchPlan` from a saved JSON file or inline step list |
 | `generate_pdf_report` | Generate a multi-page Metashape-style PDF Processing Report |
+| `suggest_workflow` | Inspect photo metadata & companion files to classify the dataset and suggest CRS, steps, and a tailored `BatchPlan` |
 
 ## Resources & Prompts
 - **Resources:** `mmvii-studio://doctor`, `mmvii-studio://spectral-indices`, `mmvii-studio://rig-presets`, `mmvii-studio://benchmarks/presets`, `mmvii-studio://batch-tasks`
