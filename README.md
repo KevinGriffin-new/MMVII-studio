@@ -41,6 +41,14 @@ doing the photogrammetry. Studio runs the `MMVII` binary and displays what it wr
 - **DSM / DTM Gridding & Contours (`Workflow ▸ Build DEM…`, `Tools ▸ Generate Contours…`):** grids full point clouds into **DSM** GeoTIFFs (max Z) or ground-class-filtered clouds into **DTM** GeoTIFFs (mean Z with hole interpolation) saved under `Studio-Products/`, extracts elevation contours to **GeoJSON** or **AutoCAD DXF** (`gdal_contour` or native `contourpy` marching squares), and adds **Slope (deg)**, **Aspect (deg)**, and **Contours** overlay toggles in the **Ortho / Products** tab.
 - **True-Ortho & Interactive Seamline Editing (`Workflow ▸ Build Orthomosaic…`, `Ortho` tab `Draw Patch`):** extends Studio's differential orthorectifier (for both MMVII and Metashape orientations) with vectorized DEM line-of-sight **occlusion visibility checks**, regularized log-space per-camera **radiometric color balancing** across seamlines, and interactive polygon **Draw Patch** source-image overrides applied in-place.
 
+## Mesh & Texture, Shapes/Volumes, Batch Process, Scripting & PDF Reports
+
+- **3D Mesh & Texturing (`Workflow ▸ Build Model (Mesh & Texture)…`):** drives explicit **OpenMVS** `ReconstructMesh` → `RefineMesh` → `TextureMesh` pipelines when OpenMVS is installed, or triangulates any Studio/Metashape DSM/DTM GeoTIFF directly into a UV-textured Wavefront `.obj` + `.mtl` 2.5D surface mesh displayed in the **3D** tab's **Mesh** layer.
+- **2D/3D Shapes, Elevation Profile & Stockpile Volume (`Tools ▸ Shapes, Elevation Profile & Volume…`):** persistent per-project vector shapes (`Studio-Shapes/shapes.json`) with **GeoJSON** import/export and **DXF R12** export, live DEM **Elevation Profile** sampling + CSV export, and **Stockpile Cut/Fill Volume** measurement against a best-fit boundary plane, mean boundary elevation, or custom base level.
+- **Batch Process Runner (`Workflow ▸ Batch Process…`):** chains repeatable processing stages (`scan_images`, `analyze_quality`, `classify_ground`, `build_dem`, `build_contours`, `build_mesh`, `build_ortho`, `generate_report`, `run_mmvii`) into JSON-serializable plans with cancellation and Jobs dock progress.
+- **Python Scripting API, Console & `-r script.py` (`View ▸ Panes ▸ Python Console`, `Tools ▸ Run Script…`):** embeds a live Python REPL pre-bound to `Studio` (`mmvii_studio.studio_api`), `doc`, `chunk`, `window`, and `np`, and supports headless CLI automation via `mmvii-studio -r pipeline.py [project_folder]` (mirroring `MetashapePro -r`).
+- **Full PDF Processing Report (`File ▸ Export ▸ Generate Report (PDF)…`):** generates multi-page vector PDF reports (survey summary & 2D camera/GCP/shape map, camera calibration table & radial distortion plots, GCP/Check & scale-bar tables, and DEM hillshade/histogram, orthomosaic preview, and shape/volume measurements).
+
 ## Metashape reference
 
 Agisoft Metashape Pro is the reference that MMVII's results are checked against. With a
