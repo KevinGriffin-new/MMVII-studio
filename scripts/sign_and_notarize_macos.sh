@@ -61,6 +61,36 @@ SIGN_MODE="adhoc"
 IDENTITY="-"
 CODESIGN_EXTRA=()
 
+decode_b64_env_to_file() {
+  local env_name="$1"
+  local out_file="$2"
+  python3 - "$env_name" "$out_file" <<'PY'
+import base64, os, re, sys
+name, out_path = sys.argv[1], sys.argv[2]
+raw = os.environ.get(name, "")
+# Strip whitespace/newlines and accidental surrounding quotes from pasted secrets
+cleaned = re.sub(r"\s+", "", raw).strip("\"'")
+if not cleaned:
+    sys.stderr.write(f"::error::{name} is empty after stripping whitespace.\n")
+    sys.exit(1)
+# Normalize missing '=' padding
+pad = (-len(cleaned)) % 4
+if pad:
+    cleaned += "=" * pad
+try:
+    data = base64.b64decode(cleaned, validate=True)
+except Exception as exc:
+    bad = sorted({ch for ch in cleaned if ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="})
+    sys.stderr.write(
+        f"::error::{name} is not valid base64 ({exc}; length={len(cleaned)}, "
+        f"unexpected_char_count={len(bad)}). Re-encode with: base64 -i cert.p12 | tr -d '\\n' | pbcopy\n"
+    )
+    sys.exit(1)
+with open(out_path, "wb") as fp:
+    fp.write(data)
+PY
+}
+
 # ── 1. Resolve Developer ID signing identity ────────────────────────────────
 if [ -n "${DEVELOPER_ID:-}" ] && [ -z "$CERT_P12_B64" ]; then
   # Local macOS developer run using an already-installed login keychain identity
@@ -79,7 +109,7 @@ elif [ -n "$CERT_P12_B64" ]; then
   KEYCHAIN_PASS="$(uuidgen 2>/dev/null || openssl rand -hex 24)"
   CERT_P12="$TMP_WORK/cert.p12"
 
-  echo "$CERT_P12_B64" | base64 --decode > "$CERT_P12"
+  CERT_P12_B64="$CERT_P12_B64" decode_b64_env_to_file CERT_P12_B64 "$CERT_P12"
 
   security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
   security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -179,15 +209,21 @@ if [ "$SIGN_MODE" = "developer-id" ]; then
 fi
 
 # ── 4. Notarize + print full notary log + staple both DMG and .app ──────────
+TEAM_ID="${APPLE_TEAM_ID:-}"
+if [ -z "$TEAM_ID" ] && [[ "$IDENTITY" =~ \(([A-Z0-9]{10})\)$ ]]; then
+  TEAM_ID="${BASH_REMATCH[1]}"
+  echo "==> Auto-detected Apple Team ID from signing identity: $TEAM_ID"
+fi
+
 NOTARY_ARGS=()
 if [ "$SIGN_MODE" = "developer-id" ]; then
   if [ -n "${NOTARY_PROFILE:-}" ]; then
     NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "$APP_PASS" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-    NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$APP_PASS" --team-id "$APPLE_TEAM_ID")
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "$APP_PASS" ] && [ -n "$TEAM_ID" ]; then
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$APP_PASS" --team-id "$TEAM_ID")
   elif [ -n "${APPLE_API_KEY_P8_BASE64:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER_ID:-}" ]; then
     API_KEY_FILE="$TMP_WORK/AuthKey_${APPLE_API_KEY_ID}.p8"
-    echo "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_FILE"
+    decode_b64_env_to_file APPLE_API_KEY_P8_BASE64 "$API_KEY_FILE"
     NOTARY_ARGS=(--key "$API_KEY_FILE" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
   elif [ "$REQUIRE_SIGNING" = "true" ]; then
     echo "::error::REQUIRE_SIGNING=true but notarization credentials (APPLE_ID + APPLE_APP_PASSWORD + APPLE_TEAM_ID, or APPLE_API_KEY_*) are missing." >&2
