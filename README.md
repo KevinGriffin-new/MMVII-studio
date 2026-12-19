@@ -33,6 +33,14 @@ doing the photogrammetry. Studio runs the `MMVII` binary and displays what it wr
 - **Multispectral Rigid Rig (`Tools ▸ Camera ▸ Multispectral Rigid Rig (MMVII BlockInstr)…`):** computes master-to-slave lever arms (mm) and boresight angles (deg) directly from the active MMVII orientation via SVD chordal rotation averaging, configures `MMVII BlockInstrEdit` + `BlockInstrInitCam` (with MicaSense, DJI Mavic 3M, and Split Bayer presets), and binds the calibrated block into `OriBundleAdj` (`InInstrBlock` / `OutInstrBlock` / `BOI`).
 - **Native Radiometric & Reflectance Calibration (`Tools ▸ Calibrate Reflectance…`):** converts single-band MicaSense and DJI multispectral imagery to 16-bit reflectance TIFFs (`32768 = 100%`) purely in NumPy + Pillow (black-level subtraction, radial vignette polynomial, row-gradient exposure/gain, calibrated reflectance panel ROI scaling, and DLS sun-sensor irradiance compensation) and includes a safe AST-validated spectral index / band-math engine (`NDVI`, `NDRE`, `GNDVI`, `SAVI`, `OSAVI`, `EVI2`, `CIrededge`, `CIgreen`, or custom formulas).
 
+## Dense Cloud, Ground Classification, DSM/DTM, Contours & True-Ortho
+
+- **Explicit Dense MVS Provider (`Workflow ▸ Build Point Cloud…`):** exports MMVII orientations directly to COLMAP `OPENCV` models (`cameras.txt`, `images.txt`, `points3D.txt`), drives explicit companion dense MVS pipelines (**OpenMVS** `InterfaceCOLMAP` + `DensifyPointCloud`, **COLMAP** PatchMatch Stereo + Fusion, or verified **MMVII** `EpipRectification` + `DenseMatchEpipGen`), or loads existing binary/ASCII PLY clouds straight into the 3D scene.
+- **3D Region Box, Cloud Modes & Predefined Views (`Model (3D)` tab):** auto-fits a wireframe 3D Region Box for clipping (`RegionBox`), switches dense point cloud rendering between **Colors**, **Elevation**, **Classes** (ASPRS palette), and **Confidence**, and adds one-click **Top / Front / Side / Reset** predefined camera views.
+- **Ground Point Classification (`Tools ▸ Point Cloud ▸ Classify Ground Points…`):** classifies bare-earth ground points (ASPRS class `2`) vs. structures/vegetation via **PDAL** `filters.smrf` when available or a zero-dependency vectorized NumPy progressive morphological filter, matching Metashape 2.3.2 parameters (`Max angle`, `Max distance`, `Cell size`, `Max terrain slope`).
+- **DSM / DTM Gridding & Contours (`Workflow ▸ Build DEM…`, `Tools ▸ Generate Contours…`):** grids full point clouds into **DSM** GeoTIFFs (max Z) or ground-class-filtered clouds into **DTM** GeoTIFFs (mean Z with hole interpolation) saved under `Studio-Products/`, extracts elevation contours to **GeoJSON** or **AutoCAD DXF** (`gdal_contour` or native `contourpy` marching squares), and adds **Slope (deg)**, **Aspect (deg)**, and **Contours** overlay toggles in the **Ortho / Products** tab.
+- **True-Ortho & Interactive Seamline Editing (`Workflow ▸ Build Orthomosaic…`, `Ortho` tab `Draw Patch`):** extends Studio's differential orthorectifier (for both MMVII and Metashape orientations) with vectorized DEM line-of-sight **occlusion visibility checks**, regularized log-space per-camera **radiometric color balancing** across seamlines, and interactive polygon **Draw Patch** source-image overrides applied in-place.
+
 ## Metashape reference
 
 Agisoft Metashape Pro is the reference that MMVII's results are checked against. With a
@@ -97,9 +105,10 @@ The output goes to `Metashape-Reference/<band>/Studio-Ortho/`:
   shift between them is the mismatch.
 - `result.json`
 
-The Products tab shows these orthos next to Metashape's, with *Seamlines* and *Source image per
-cell* views. Not yet supported: colour balancing, occlusion handling, MMVII orientations, and the
-slave bands of a multispectral rig (only the master band is used).
+The Products tab shows these orthos next to Metashape's, with *Seamlines*, *Source image per
+cell*, and interactive *Draw Patch* views. Supports both MMVII and Metashape orientations,
+optional DEM occlusion checks (true-ortho), and per-camera radiometric colour balancing. Not yet
+supported: the slave bands of a multispectral rig (only the master band is used).
 
 ## PPK geotags (DJI MRK + .pos)
 

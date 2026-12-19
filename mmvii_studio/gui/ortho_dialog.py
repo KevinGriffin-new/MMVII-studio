@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QLabel, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+                               QFormLayout, QLabel, QVBoxLayout)
 
 from .. import ortho
 
@@ -16,7 +16,7 @@ PLANE = "Level plane (no DEM: rectification only)"
 
 class OrthoDialog(QDialog):
     def __init__(self, label: str, dems: list[tuple[str, Path]], units: str, start_dir: Path, parent=None):
-        """dems: (name, GeoTIFF) of the elevation models at hand, e.g. Metashape's DSM and DTM."""
+        """dems: (name, GeoTIFF) of the elevation models at hand, e.g. Studio / Metashape DSM and DTM."""
         super().__init__(parent)
         self.setWindowTitle("Ortho ▸ Orthorectify")
         self.dems = dict(dems)
@@ -36,6 +36,10 @@ class OrthoDialog(QDialog):
         self.resampling = QComboBox()
         self.resampling.addItems(ortho.RESAMPLING)
         self.resampling.setCurrentText(d.resampling)
+        self.cb_occlusion = QCheckBox("True-ortho occlusion check (reject DEM-occluded rays)")
+        self.cb_occlusion.setChecked(d.occlusion_check)
+        self.cb_color_balance = QCheckBox("Color balancing across seamlines (per-camera gain)")
+        self.cb_color_balance.setChecked(d.color_balance)
 
         form = QFormLayout()
         form.addRow("Elevation model", self.dem)
@@ -44,13 +48,14 @@ class OrthoDialog(QDialog):
         form.addRow("Plane height", self.height)
         form.addRow("Pixel size", self.resolution)
         form.addRow("Resampling", self.resampling)
-        form.addRow("Seamlines", QLabel("Nearest nadir: each cell from the image whose centre is closest"))
+        form.addRow("True-Ortho", self.cb_occlusion)
+        form.addRow("Radiometry", self.cb_color_balance)
+        form.addRow("Seamlines", QLabel("Nearest nadir (editable afterward via Products ▸ Draw Patch)"))
         about = QLabel(
-            f"Projects every ground cell of the elevation model into the {label} images with their Metashape "
-            "poses and calibration, and resamples the nearest-nadir image there. A DTM gives a standard ortho; "
-            "a DSM corrects buildings and trees too, but hidden ground is not detected (no occlusion test), "
-            "so a true ortho shows duplicated edges where the DSM is steep. Cameras and DEM must use the same "
-            "heights: for an orthometric DEM (e.g. LidarBC) and ellipsoidal cameras, add the geoid undulation.")
+            f"Projects every ground cell of the elevation model into the {label} images with their poses "
+            "and calibration, and resamples the nearest-nadir visible image there. Enable True-ortho occlusion "
+            "check on a DSM to avoid double-mapped walls and trees; enable Color balancing to equalize exposure "
+            "differences across flight lines.")
         about.setWordWrap(True)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -76,6 +81,7 @@ class OrthoDialog(QDialog):
         plane = choice == PLANE
         self.height.setEnabled(plane)
         self.offset.setEnabled(not plane)
+        self.cb_occlusion.setEnabled(not plane)
         path = self._dem_path()
         self.dem_note.setText(str(path) if path else ("Relief displacement is not corrected"
                                                       if plane else "Choose a GeoTIFF"))
@@ -96,6 +102,13 @@ class OrthoDialog(QDialog):
         choice = self.dem.currentText()
         plane = choice == PLANE
         label = "plane" if plane else (self.other.stem if choice == OTHER and self.other else choice)
-        return ortho.OrthoSettings(dem=None if plane else self._dem_path(), dem_label=label,
-                                   height=self.height.value(), height_offset=0.0 if plane else self.offset.value(),
-                                   resolution=self.resolution.value(), resampling=self.resampling.currentText())
+        return ortho.OrthoSettings(
+            dem=None if plane else self._dem_path(),
+            dem_label=label,
+            height=self.height.value(),
+            height_offset=0.0 if plane else self.offset.value(),
+            resolution=self.resolution.value(),
+            resampling=self.resampling.currentText(),
+            occlusion_check=(not plane) and self.cb_occlusion.isChecked(),
+            color_balance=self.cb_color_balance.isChecked(),
+        )

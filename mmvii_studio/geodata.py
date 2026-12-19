@@ -232,6 +232,26 @@ def hillshade(dem: np.ndarray, resolution: float, azimuth: float = 315, altitude
     return np.clip(lit / np.sqrt(1 + dzdx ** 2 + dzdy ** 2), 0, 1)
 
 
+def slope_deg(dem: np.ndarray, resolution: float) -> np.ndarray:
+    """Terrain slope in degrees [0..90] from an elevation grid (NaN preserved)."""
+    gy, gx = np.gradient(dem.astype(np.float64, copy=False), resolution)
+    s = np.degrees(np.arctan(np.hypot(gx, gy))).astype(np.float32)
+    s[~np.isfinite(dem)] = np.nan
+    return s
+
+
+def aspect_deg(dem: np.ndarray, resolution: float, flat_slope_deg: float = 0.05) -> np.ndarray:
+    """Terrain aspect in degrees clockwise from North [0..360); flat areas and NaNs are NaN."""
+    gy, gx = np.gradient(dem.astype(np.float64, copy=False), resolution)
+    dzdx, dzdy = gx, -gy  # positive dy is north; downhill direction is (-dzdx, -dzdy)
+    # Clockwise from North: atan2(east_down, north_down) = atan2(-dzdx, -dzdy)
+    ang = (np.degrees(np.arctan2(-dzdx, -dzdy)) + 360.0) % 360.0
+    out = ang.astype(np.float32)
+    flat = np.degrees(np.arctan(np.hypot(dzdx, dzdy))) < flat_slope_deg
+    out[flat | ~np.isfinite(dem)] = np.nan
+    return out
+
+
 # ---------------- PLY ----------------
 
 _PLY_TYPES = {"char": "i1", "int8": "i1", "uchar": "u1", "uint8": "u1", "short": "i2", "int16": "i2",
@@ -250,6 +270,11 @@ class PointCloud:
     def colour_props(self) -> list[str]:
         """Properties that hold colour or band values, in file order."""
         return [k for k in self.props if k.lower() not in NOT_COLOUR]
+
+    def rgb(self, bands: list[str] | None = None) -> np.ndarray:
+        """Return Nx3 float32 RGB colors in [0, 1] via :func:`cloud_colours`."""
+        cols, _ = cloud_colours(self, bands or [])
+        return np.asarray(cols, dtype=np.float32)
 
 
 def read_ply(path: Path, max_points: int | None = None, seed: int = 0) -> PointCloud:
