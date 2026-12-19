@@ -95,6 +95,8 @@ def test_package_wheelhouse_no_deps_and_formula_generation(tmp_path):
     assert "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.2.0rc1/mmvii-studio-0.2.0rc1-linux-x86_64.tar.gz" in rb_text
     assert digest in rb_text
     assert 'depends_on "python@3.12"' in rb_text
+    assert 'system pip3, "--python", libexec/"bin/python",' in rb_text
+    assert rb_text.index('"--python"') < rb_text.index('"install"')
     assert '"--no-index"' in rb_text
     assert 'mmvii-studio --doctor' in rb_text
 
