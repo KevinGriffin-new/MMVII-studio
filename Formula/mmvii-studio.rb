@@ -1,20 +1,20 @@
 class MmviiStudio < Formula
   desc "Desktop photogrammetry front end for IGN MMVII"
   homepage "https://github.com/KevinGriffin-new/MMVII-studio"
-  version "0.1.5"
+  version "0.1.6"
   license "CECILL-B"
 
   on_macos do
     on_arm do
-      url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.1.5/mmvii-studio-0.1.5-macos-arm64.tar.gz"
-      sha256 "a3df13f2c562bd4ad4f199122dd0177005a393295b3b7e4f3c5ef6fe785ca110"
+      url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.1.6/mmvii-studio-0.1.6-macos-arm64.tar.gz"
+      sha256 "c19ab7118a49a4b0d2b02127015d932c648699d55846704ce7c9b054154aa1fa"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.1.5/mmvii-studio-0.1.5-linux-x86_64.tar.gz"
-      sha256 "374166931a3fa6c3e8a53c0c184e092525967544e4479c553d8f5e450375403d"
+      url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.1.6/mmvii-studio-0.1.6-linux-x86_64.tar.gz"
+      sha256 "e90375a31baf7474f9aab67a1aec0471a5f4327360fe71dd32b47458c3a9b3d3"
     end
   end
 
