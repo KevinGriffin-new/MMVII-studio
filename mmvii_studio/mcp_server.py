@@ -1,11 +1,14 @@
-"""Headless Model Context Protocol (MCP) stdio server for MMVII Studio (Tier 1).
+"""Headless Model Context Protocol (MCP) stdio server for MMVII Studio (Tier 1 + Tier 2).
 
 Zero-extra-dependency JSON-RPC 2.0 implementation speaking the MCP stdio transport
 (`2024-11-05`, `2025-03-26`, `2025-06-18`) so AI coding/photogrammetry clients
 (Antigravity, Claude Desktop, Claude Code, Cursor, etc.) can inspect projects,
 score image quality, clean tie points, run MMVII SfM / bundle adjustment / coded
 targets / scale bars / rigid-rig calibration, calibrate multispectral reflectance,
-and run benchmarks without launching Qt.
+classify ground points, generate DSM/DTM/contours/meshes/true & multispectral
+orthomosaics, measure elevation profiles & stockpile volumes, manage vector shapes,
+execute batch plans, generate PDF processing reports, and run benchmarks without
+launching Qt.
 
 Launch with:
   mmvii-studio --mcp
@@ -752,6 +755,379 @@ def _tool_run_benchmarks(args: dict[str, Any], _jobs: JobManager) -> dict[str, A
     return bench.run_suite(preset_name=preset, cases=cases)
 
 
+# ---------------- Tier 2 Tool Implementations (Production, GIS & Reports) ----------------
+
+def _resolve_proj_path(root: Path, raw: Any, default: Path | None = None) -> Path | None:
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    p = Path(s).expanduser()
+    return p.resolve() if p.is_absolute() else (root / p).resolve()
+
+
+def _extract_xy_from_args(root: Path, args: dict[str, Any], *, coord_key: str, expected_kind: str) -> list[tuple[float, float]]:
+    raw_coords = args.get(coord_key)
+    if isinstance(raw_coords, list) and raw_coords:
+        pts = [(float(pt[0]), float(pt[1])) for pt in raw_coords]
+        return pts
+    shape_name = str(args.get("shape_name", "")).strip()
+    if shape_name:
+        from . import shapes as shapesmod
+        store = shapesmod.ShapeStore.load(root)
+        match = next((s for s in store.shapes if s.name == shape_name or s.id == shape_name), None)
+        if match is None:
+            avail = [s.name for s in store.shapes]
+            raise FileNotFoundError(f"Shape {shape_name!r} not found in project; available: {avail}")
+        if expected_kind and match.kind != expected_kind:
+            raise ValueError(f"Shape {shape_name!r} has kind {match.kind!r}, expected {expected_kind!r}")
+        return [(float(pt[0]), float(pt[1])) for pt in match.coords]
+    raise ValueError(f"Provide either {coord_key!r} (list of [x, y] pairs) or 'shape_name'")
+
+
+def _tool_classify_ground_points(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod
+
+    root = _req_dir(args)
+    ply_in = _resolve_proj_path(root, args.get("ply_in"))
+    if ply_in is None or not ply_in.is_file():
+        raise FileNotFoundError(f"Input PLY point cloud not found: {ply_in}")
+    default_out = root / densemod.STUDIO_PRODUCTS_DIR / f"{ply_in.stem}_classified.ply"
+    ply_out = _resolve_proj_path(root, args.get("ply_out"), default=default_out)
+    assert ply_out is not None
+    cfg = densemod.GroundClassConfig(
+        max_angle_deg=float(args.get("max_angle_deg", 10.0)),
+        max_distance_m=float(args.get("max_distance_m", 1.0)),
+        cell_size_m=float(args.get("cell_size_m", 50.0)),
+        max_terrain_slope_deg=float(args.get("max_terrain_slope_deg", 10.0)),
+        grid_step_m=float(args.get("grid_step_m", 0.0)),
+    )
+    provider = str(args.get("provider", "auto")).strip() or "auto"
+    return densemod.classify_ground_points(ply_in, ply_out, cfg, provider=provider)
+
+
+def _tool_build_dem(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod
+    from .project import Project
+
+    root = _req_dir(args)
+    proj = Project.open(root)
+    crs = proj.effective_crs()
+    ply_in = _resolve_proj_path(root, args.get("ply_in"))
+    if ply_in is None or not ply_in.is_file():
+        raise FileNotFoundError(f"Input PLY point cloud not found: {ply_in}")
+    out_dir = _resolve_proj_path(root, args.get("out_dir"), default=root / densemod.STUDIO_PRODUCTS_DIR)
+    assert out_dir is not None
+    classes_raw = args.get("classes") or ()
+    classes = tuple(int(c) for c in classes_raw)
+    cfg = densemod.DemConfig(
+        label=str(args.get("label", "DSM")).strip() or "DSM",
+        resolution=float(args.get("resolution", 0.0)),
+        classes=classes,
+        aggregation=str(args.get("aggregation", "max")).strip() or "max",
+        interpolate=bool(args.get("interpolate", True)),
+    )
+    res = densemod.build_dem_from_cloud(ply_in, out_dir, crs, cfg)
+    prod = res.get(cfg.label)
+    return {
+        "label": cfg.label,
+        "out_dir": str(res.out_dir),
+        "tif_path": str(prod.path(res.out_dir, "tif")) if prod else None,
+        "preview_path": str(prod.path(res.out_dir, "preview")) if prod and "preview" in prod.files else None,
+        "info": prod.info if prod else {},
+        "classes": list(classes),
+        "aggregation": cfg.aggregation,
+    }
+
+
+def _tool_generate_contours(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod
+
+    root = _req_dir(args)
+    dem_path = _resolve_proj_path(root, args.get("dem_path"))
+    if dem_path is None or not dem_path.is_file():
+        raise FileNotFoundError(f"Input DEM GeoTIFF not found: {dem_path}")
+    out_path = _resolve_proj_path(
+        root, args.get("out_path"), default=root / densemod.STUDIO_PRODUCTS_DIR / "contours.geojson"
+    )
+    assert out_path is not None
+    min_v = args.get("min_elevation") if args.get("min_elevation") is not None else args.get("min_value")
+    max_v = args.get("max_elevation") if args.get("max_elevation") is not None else args.get("max_value")
+    cfg = densemod.ContourConfig(
+        interval=float(args.get("interval", 1.0)),
+        min_value=float(min_v) if min_v is not None else None,
+        max_value=float(max_v) if max_v is not None else None,
+    )
+    provider = str(args.get("provider", "auto")).strip() or "auto"
+    return densemod.generate_contours(dem_path, out_path, cfg, provider=provider)
+
+
+def _tool_build_mesh(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod, mesh as meshmod
+
+    root = _req_dir(args)
+    dem_path = _resolve_proj_path(root, args.get("dem_path"))
+    if dem_path is None or not dem_path.is_file():
+        raise FileNotFoundError(f"Input DEM GeoTIFF not found: {dem_path}")
+    out_obj = _resolve_proj_path(
+        root, args.get("out_obj"), default=root / densemod.STUDIO_PRODUCTS_DIR / "surface_mesh.obj"
+    )
+    assert out_obj is not None
+    ortho_tex = _resolve_proj_path(root, args.get("ortho_texture"))
+    if ortho_tex is not None and not ortho_tex.is_file():
+        raise FileNotFoundError(f"Ortho texture GeoTIFF not found: {ortho_tex}")
+    stride = max(1, int(args.get("stride", 1)))
+    return meshmod.build_mesh_from_dem(dem_path, out_obj, stride=stride, ortho_texture=ortho_tex)
+
+
+def _tool_build_ortho(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import mmvii_ori, ortho as orthomod
+    from .project import Project
+
+    root = _req_dir(args)
+    proj = Project.open(root)
+    if not proj.images:
+        proj.scan_images()
+    crs = proj.effective_crs()
+
+    ori_raw = str(args.get("ori_dir") or args.get("orientation") or "").strip()
+    if ori_raw:
+        ori_dir = _resolve_proj_path(root, ori_raw)
+        if ori_dir is None or not ori_dir.is_dir():
+            alt = root / "MMVII-PhgrProj" / "Ori" / ori_raw
+            ori_dir = alt if alt.is_dir() else ori_dir
+    else:
+        oris = mmvii_ori.list_orientations(root)
+        ori_dir = oris[0] if oris else None
+    if ori_dir is None or not ori_dir.is_dir():
+        raise FileNotFoundError(f"MMVII orientation folder not found: {ori_dir or '(none in project)'}")
+
+    dem_path = _resolve_proj_path(root, args.get("dem_path"))
+    if args.get("dem_path") and (dem_path is None or not dem_path.is_file()):
+        raise FileNotFoundError(f"DEM GeoTIFF not found: {dem_path}")
+
+    settings = orthomod.OrthoSettings(
+        dem=dem_path,
+        dem_label=str(args.get("dem_label") or (dem_path.stem if dem_path else "Plane")),
+        height=float(args.get("height", 0.0)),
+        resolution=float(args.get("resolution", 0.0)),
+        resampling=str(args.get("resampling", orthomod.RESAMPLING[1])),
+        occlusion_check=bool(args.get("occlusion_check", False)),
+        color_balance=bool(args.get("color_balance", False)),
+        multispectral=bool(args.get("multispectral", False)),
+        use_reflectance=bool(args.get("use_reflectance", False)),
+        spectral_indices=tuple(str(x) for x in (args.get("spectral_indices") or ())),
+    )
+    img_paths = [im.path for im in proj.images if im.enabled]
+    res = orthomod.orthorectify_mmvii(
+        ori_dir, root, crs, settings, image_paths=img_paths, images=proj.images,
+    )
+    return {
+        "out_dir": str(res.out_dir),
+        "multispectral": settings.multispectral,
+        "use_reflectance": settings.use_reflectance,
+        "products": [
+            {
+                "name": pr.name,
+                "kind": pr.kind,
+                "info": pr.info,
+                "files": {k: str(res.out_dir / v) for k, v in pr.files.items()},
+            }
+            for pr in res.products
+        ],
+    }
+
+
+def _tool_measure_elevation_profile(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    import numpy as np
+    from . import shapes as shapesmod
+
+    root = _req_dir(args)
+    dem_path = _resolve_proj_path(root, args.get("dem_path"))
+    if dem_path is None or not dem_path.is_file():
+        raise FileNotFoundError(f"DEM GeoTIFF not found: {dem_path}")
+    polyline = _extract_xy_from_args(root, args, coord_key="coords", expected_kind="polyline")
+    n_samples = max(2, int(args.get("n_samples", 200)))
+    prof = shapesmod.sample_elevation_profile(dem_path, polyline, n_samples=n_samples)
+    include_samples = bool(args.get("include_samples", False))
+    finite_z = prof.elevations[np.isfinite(prof.elevations)]
+    out: dict[str, Any] = {
+        "dem_path": str(dem_path),
+        "vertex_count": len(polyline),
+        "sample_count": int(len(prof.distances)),
+        "valid_samples": int(finite_z.size),
+        "length_2d_m": round(prof.length_2d, 4),
+        "length_3d_m": round(prof.length_3d, 4),
+        "min_z": prof.min_z,
+        "max_z": prof.max_z,
+        "elevation_gain_m": round(prof.elevation_gain, 4),
+        "elevation_loss_m": round(prof.elevation_loss, 4),
+    }
+    if include_samples:
+        out["distances"] = [round(float(d), 4) for d in prof.distances]
+        out["elevations"] = [float(z) if math.isfinite(float(z)) else None for z in prof.elevations]
+    return out
+
+
+def _tool_measure_stockpile_volume(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import shapes as shapesmod
+
+    root = _req_dir(args)
+    dem_path = _resolve_proj_path(root, args.get("dem_path"))
+    if dem_path is None or not dem_path.is_file():
+        raise FileNotFoundError(f"DEM GeoTIFF not found: {dem_path}")
+    polygon = _extract_xy_from_args(root, args, coord_key="polygon", expected_kind="polygon")
+    base_mode = str(args.get("base_mode", "best_fit_plane")).strip() or "best_fit_plane"
+    custom_level = float(args.get("custom_level", 0.0))
+    rep = shapesmod.compute_stockpile_volume(
+        dem_path, polygon, base_mode=base_mode, custom_level=custom_level,
+    )
+    return {
+        "dem_path": str(dem_path),
+        "base_mode": rep.base_mode,
+        "cut_volume_m3": round(rep.cut_volume, 4),
+        "fill_volume_m3": round(rep.fill_volume, 4),
+        "net_volume_m3": round(rep.net_volume, 4),
+        "area_2d_m2": round(rep.area_2d, 4),
+        "area_3d_m2": round(rep.area_3d, 4),
+        "perimeter_m": round(rep.perimeter, 4),
+        "min_z": rep.min_z,
+        "mean_z": rep.mean_z,
+        "max_z": rep.max_z,
+        "pixel_count": rep.pixel_count,
+        "pixel_resolution_m": rep.pixel_resolution,
+    }
+
+
+def _tool_manage_shapes(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod, shapes as shapesmod
+    from .project import Project
+
+    root = _req_dir(args)
+    action = str(args.get("action", "list")).strip().lower()
+    store = shapesmod.ShapeStore.load(root)
+
+    if action == "list":
+        return {
+            "count": len(store.shapes),
+            "shapes": [s.to_dict() for s in store.shapes],
+        }
+
+    if action == "add":
+        name = str(args.get("name", "")).strip()
+        kind = str(args.get("kind", "")).strip().lower()
+        coords_raw = args.get("coords")
+        if not name or kind not in ("point", "polyline", "polygon"):
+            raise ValueError("action='add' requires 'name' and 'kind' ('point', 'polyline', or 'polygon')")
+        if not isinstance(coords_raw, list) or not coords_raw:
+            raise ValueError("action='add' requires non-empty 'coords' list of [x, y] or [x, y, z] tuples")
+        coords = [tuple(float(v) for v in pt) for pt in coords_raw]
+        layer = str(args.get("layer", "Default")).strip() or "Default"
+        attrs = args.get("attributes") if isinstance(args.get("attributes"), dict) else None
+        sh = store.add(name, kind, coords, layer=layer, attributes=attrs)
+        store.save()
+        return {"added": sh.to_dict(), "count": len(store.shapes)}
+
+    if action == "remove":
+        target = str(args.get("shape_id") or args.get("name") or "").strip()
+        if not target:
+            raise ValueError("action='remove' requires 'shape_id' or 'name'")
+        match = next((s for s in store.shapes if s.id == target or s.name == target), None)
+        if match is None:
+            return {"removed": False, "target": target, "count": len(store.shapes)}
+        removed = store.remove(match.id)
+        store.save()
+        return {"removed": removed, "shape_id": match.id, "name": match.name, "count": len(store.shapes)}
+
+    if action == "export_geojson":
+        out_path = _resolve_proj_path(
+            root, args.get("out_path"), default=root / densemod.STUDIO_PRODUCTS_DIR / "shapes.geojson"
+        )
+        assert out_path is not None
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        epsg = Project.open(root).effective_crs().to_epsg()
+        written = store.export_geojson(out_path, epsg=epsg)
+        return {"exported": str(written), "format": "geojson", "count": len(store.shapes), "epsg": epsg}
+
+    if action == "export_dxf":
+        out_path = _resolve_proj_path(
+            root, args.get("out_path"), default=root / densemod.STUDIO_PRODUCTS_DIR / "shapes.dxf"
+        )
+        assert out_path is not None
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        written = store.export_dxf(out_path)
+        return {"exported": str(written), "format": "dxf", "count": len(store.shapes)}
+
+    raise ValueError(
+        f"Unsupported shapes action {action!r}; expected one of: list, add, remove, export_geojson, export_dxf"
+    )
+
+
+def _tool_run_batch_plan(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import batch as batchmod
+
+    root = _req_dir(args)
+    plan_raw = args.get("plan_path")
+    steps_raw = args.get("steps")
+    if plan_raw:
+        plan_path = _resolve_proj_path(root, plan_raw)
+        if plan_path is None or not plan_path.is_file():
+            raise FileNotFoundError(f"Batch plan JSON not found: {plan_path}")
+        plan = batchmod.BatchPlan.load(plan_path)
+    elif isinstance(steps_raw, list) and steps_raw:
+        steps = [
+            batchmod.BatchStep(
+                task=str(s["task"]),
+                params=dict(s.get("params") or {}),
+                enabled=bool(s.get("enabled", True)),
+                label=str(s.get("label", "")),
+            )
+            for s in steps_raw
+        ]
+        plan = batchmod.BatchPlan(
+            steps=steps,
+            stop_on_error=bool(args.get("stop_on_error", True)),
+        )
+    else:
+        raise ValueError("Provide either 'plan_path' (JSON file) or 'steps' (list of batch step objects)")
+
+    if "stop_on_error" in args:
+        plan.stop_on_error = bool(args["stop_on_error"])
+
+    res = batchmod.run_batch(root, plan)
+    return {
+        "project_root": res.project_root,
+        "ok": res.ok,
+        "elapsed_s": round(res.total_s, 3),
+        "steps": [
+            {
+                "index": st.index,
+                "task": st.task,
+                "label": st.label,
+                "status": st.status,
+                "elapsed_s": round(st.elapsed_s, 3),
+                "output": _json_safe(st.output),
+                "error": st.error,
+            }
+            for st in res.steps
+        ],
+    }
+
+
+def _tool_generate_pdf_report(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import dense as densemod, report as reportmod
+
+    root = _req_dir(args)
+    out_pdf = _resolve_proj_path(
+        root, args.get("out_pdf"), default=root / densemod.STUDIO_PRODUCTS_DIR / "processing_report.pdf"
+    )
+    assert out_pdf is not None
+    opt = reportmod.ReportOptions(
+        title=str(args.get("title") or f"MMVII Studio Report — {root.name}"),
+        description=str(args.get("description") or ""),
+    )
+    return reportmod.generate_pdf_report(root, out_pdf, opt)
+
+
 # ---------------- Tool Registry (Schemas + Dispatch) ----------------
 
 TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], dict[str, Any]]]] = [
@@ -996,6 +1372,220 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
         },
         _tool_run_benchmarks,
     ),
+    (
+        {
+            "name": "classify_ground_points",
+            "description": "Classify ground (ASPRS class 2) vs non-ground points in a PLY point cloud using PDAL SMRF (when installed) or the native NumPy progressive morphological filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "ply_in": {"type": "string", "description": "Input PLY point cloud path (relative to project_dir or absolute)."},
+                    "ply_out": {"type": "string", "description": "Optional output classified PLY path (default Studio-Products/<stem>_classified.ply)."},
+                    "provider": {"type": "string", "enum": ["auto", "pdal", "native"], "description": "Ground classification backend (default 'auto')."},
+                    "max_angle_deg": {"type": "number", "description": "Max terrain slope angle in degrees (default 10.0)."},
+                    "max_distance_m": {"type": "number", "description": "Max elevation above ground surface in meters (default 1.0)."},
+                    "cell_size_m": {"type": "number", "description": "Max morphological window width in meters (default 50.0)."},
+                    "max_terrain_slope_deg": {"type": "number", "description": "Max regional slope angle in degrees (default 10.0)."},
+                    "grid_step_m": {"type": "number", "description": "Optional grid step in meters (0 = auto)."},
+                },
+                "required": ["project_dir", "ply_in"],
+            },
+        },
+        _tool_classify_ground_points,
+    ),
+    (
+        {
+            "name": "build_dem",
+            "description": "Rasterize a PLY point cloud into a GeoTIFF DSM or DTM (filter by ASPRS classes=[2] for bare-earth DTM).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "ply_in": {"type": "string", "description": "Input PLY point cloud path."},
+                    "out_dir": {"type": "string", "description": "Output folder (default Studio-Products)."},
+                    "label": {"type": "string", "description": "Product label, e.g. 'DSM' or 'DTM' (default 'DSM')."},
+                    "resolution": {"type": "number", "description": "Ground sample distance in CRS units (0 = auto)."},
+                    "classes": {"type": "array", "items": {"type": "integer"}, "description": "Optional ASPRS class filter (e.g. [2] for ground-only DTM)."},
+                    "aggregation": {"type": "string", "enum": ["max", "mean", "min"], "description": "Per-cell Z aggregation (default 'max')."},
+                    "interpolate": {"type": "boolean", "description": "Fill small empty holes by interpolation (default true)."},
+                },
+                "required": ["project_dir", "ply_in"],
+            },
+        },
+        _tool_build_dem,
+    ),
+    (
+        {
+            "name": "generate_contours",
+            "description": "Extract elevation contour lines from a DEM GeoTIFF into GeoJSON or DXF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "dem_path": {"type": "string", "description": "Input DEM GeoTIFF path."},
+                    "out_path": {"type": "string", "description": "Output .geojson or .dxf path (default Studio-Products/contours.geojson)."},
+                    "interval": {"type": "number", "description": "Contour elevation interval in meters (default 1.0)."},
+                    "min_elevation": {"type": "number", "description": "Optional minimum contour elevation."},
+                    "max_elevation": {"type": "number", "description": "Optional maximum contour elevation."},
+                    "provider": {"type": "string", "enum": ["auto", "gdal", "native"], "description": "Contour extraction backend (default 'auto')."},
+                },
+                "required": ["project_dir", "dem_path"],
+            },
+        },
+        _tool_generate_contours,
+    ),
+    (
+        {
+            "name": "build_mesh",
+            "description": "Generate a 2.5D Wavefront OBJ (+ optional MTL/PNG texture) surface mesh from a DEM GeoTIFF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "dem_path": {"type": "string", "description": "Input DEM GeoTIFF path."},
+                    "out_obj": {"type": "string", "description": "Output .obj path (default Studio-Products/surface_mesh.obj)."},
+                    "stride": {"type": "integer", "description": "Grid decimation stride >= 1 (default 1)."},
+                    "ortho_texture": {"type": "string", "description": "Optional orthomosaic GeoTIFF path to drape as UV texture."},
+                },
+                "required": ["project_dir", "dem_path"],
+            },
+        },
+        _tool_build_mesh,
+    ),
+    (
+        {
+            "name": "build_ortho",
+            "description": "Orthorectify MMVII oriented images onto a DEM or plane — supports RGB/single-band True-Ortho (with occlusion check & color balancing) AND full multi-band multispectral rig orthomosaic with calibrated reflectance and NDVI/NDRE/GNDVI index GeoTIFFs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "orientation": {"type": "string", "description": "MMVII orientation folder name or path (defaults to first orientation in project)."},
+                    "dem_path": {"type": "string", "description": "Optional DEM GeoTIFF path (omit for horizontal plane at 'height')."},
+                    "dem_label": {"type": "string", "description": "Label embedded in output filename (e.g. 'DSM')."},
+                    "height": {"type": "number", "description": "Plane elevation when dem_path is omitted (default 0.0)."},
+                    "resolution": {"type": "number", "description": "Output GSD in meters (0 = auto)."},
+                    "resampling": {"type": "string", "enum": ["Nearest", "Bilinear", "Bicubic"], "description": "Pixel resampling mode (default 'Bilinear')."},
+                    "occlusion_check": {"type": "boolean", "description": "Enable DEM ray-visibility occlusion check for True-Ortho (default false)."},
+                    "color_balance": {"type": "boolean", "description": "Enable per-camera gain/offset radiometric balancing (default false)."},
+                    "multispectral": {"type": "boolean", "description": "Assemble multi-band multispectral rig orthomosaic on shared seamlines (default false)."},
+                    "use_reflectance": {"type": "boolean", "description": "Substitute calibrated 16-bit reflectance TIFFs from Studio-Reflectance/ (default false)."},
+                    "spectral_indices": {"type": "array", "items": {"type": "string"}, "description": "Spectral index presets or formulas to compute from multispectral ortho (e.g. ['NDVI', 'NDRE', 'GNDVI'])."},
+                },
+                "required": ["project_dir"],
+            },
+        },
+        _tool_build_ortho,
+    ),
+    (
+        {
+            "name": "measure_elevation_profile",
+            "description": "Sample a DEM GeoTIFF along a polyline (given as inline [[x, y], ...] coordinates or a named project shape) and return 2D/3D length, min/max elevation, and gain/loss.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "dem_path": {"type": "string", "description": "DEM GeoTIFF path."},
+                    "coords": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Inline polyline vertices [[x, y], ...]."},
+                    "shape_name": {"type": "string", "description": "Alternative to coords: name or ID of a saved polyline shape in ShapeStore."},
+                    "n_samples": {"type": "integer", "description": "Number of evenly spaced samples along the polyline (default 200)."},
+                    "include_samples": {"type": "boolean", "description": "Include full distances and elevations arrays in output (default false)."},
+                },
+                "required": ["project_dir", "dem_path"],
+            },
+        },
+        _tool_measure_elevation_profile,
+    ),
+    (
+        {
+            "name": "measure_stockpile_volume",
+            "description": "Compute cut, fill, and net volumes plus 2D/3D area over a closed polygon (inline [[x, y], ...] or named project shape) on a DEM GeoTIFF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "dem_path": {"type": "string", "description": "DEM GeoTIFF path."},
+                    "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Inline polygon vertices [[x, y], ...]."},
+                    "shape_name": {"type": "string", "description": "Alternative to polygon: name or ID of a saved polygon shape in ShapeStore."},
+                    "base_mode": {"type": "string", "enum": ["best_fit_plane", "mean_level", "min_level", "custom_level"], "description": "Reference base surface mode (default 'best_fit_plane')."},
+                    "custom_level": {"type": "number", "description": "Base elevation when base_mode='custom_level'."},
+                },
+                "required": ["project_dir", "dem_path"],
+            },
+        },
+        _tool_measure_stockpile_volume,
+    ),
+    (
+        {
+            "name": "manage_shapes",
+            "description": "List, add, remove, or export (GeoJSON / DXF) persistent 2D/3D vector shapes stored in the project's ShapeStore.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "action": {"type": "string", "enum": ["list", "add", "remove", "export_geojson", "export_dxf"]},
+                    "name": {"type": "string", "description": "Shape name (for add or remove)."},
+                    "shape_id": {"type": "string", "description": "Shape ID (for remove)."},
+                    "kind": {"type": "string", "enum": ["point", "polyline", "polygon"], "description": "Shape geometry kind (for add)."},
+                    "coords": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Vertex coordinates [[x, y], ...] or [[x, y, z], ...] (for add)."},
+                    "layer": {"type": "string", "description": "Layer name (default 'Default')."},
+                    "attributes": {"type": "object", "description": "Optional custom key/value attributes (for add)."},
+                    "out_path": {"type": "string", "description": "Export path (for export_geojson or export_dxf)."},
+                },
+                "required": ["project_dir", "action"],
+            },
+        },
+        _tool_manage_shapes,
+    ),
+    (
+        {
+            "name": "run_batch_plan",
+            "description": "Execute a multi-step MMVII Studio BatchPlan sequentially from a saved JSON plan file or an inline list of steps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "plan_path": {"type": "string", "description": "Path to a saved BatchPlan JSON file (relative to project_dir or absolute)."},
+                    "name": {"type": "string", "description": "Plan name when providing inline 'steps'."},
+                    "steps": {
+                        "type": "array",
+                        "description": "Inline list of batch steps ({task, params, enabled?, label?}).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string"},
+                                "params": {"type": "object"},
+                                "enabled": {"type": "boolean"},
+                                "label": {"type": "string"},
+                            },
+                            "required": ["task"],
+                        },
+                    },
+                    "stop_on_error": {"type": "boolean", "description": "Abort remaining steps on first failure (default true)."},
+                },
+                "required": ["project_dir"],
+            },
+        },
+        _tool_run_batch_plan,
+    ),
+    (
+        {
+            "name": "generate_pdf_report",
+            "description": "Generate a multi-page Metashape-style PDF Processing Report summarizing project cameras, calibration, tie points, GCPs, products, and survey overview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "out_pdf": {"type": "string", "description": "Output PDF path (default Studio-Products/processing_report.pdf)."},
+                    "title": {"type": "string", "description": "Report title."},
+                    "description": {"type": "string", "description": "Optional project notes / description."},
+                },
+                "required": ["project_dir"],
+            },
+        },
+        _tool_generate_pdf_report,
+    ),
 ]
 
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], JobManager], dict[str, Any]]] = {
@@ -1030,6 +1620,12 @@ RESOURCES: list[dict[str, Any]] = [
         "description": "Available performance benchmark presets, workloads, and CI latency budgets.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "mmvii-studio://batch-tasks",
+        "name": "Batch Process Tasks",
+        "description": "Supported BatchPlan task names and display labels for run_batch_plan.",
+        "mimeType": "application/json",
+    },
 ]
 
 PROMPTS: list[dict[str, Any]] = [
@@ -1047,6 +1643,13 @@ PROMPTS: list[dict[str, Any]] = [
             {"name": "project_dir", "description": "Absolute path to the multispectral project folder.", "required": True},
         ],
     },
+    {
+        "name": "full_mapping_and_volume_pipeline",
+        "description": "Run ground classification, build DSM/DTM/contours/mesh/orthomosaic, measure stockpile volume, and export a PDF processing report.",
+        "arguments": [
+            {"name": "project_dir", "description": "Absolute path to the MMVII Studio project folder.", "required": True},
+        ],
+    },
 ]
 
 
@@ -1062,6 +1665,12 @@ def _read_resource(uri: str, jobs: JobManager) -> dict[str, Any]:
     elif uri == "mmvii-studio://benchmarks/presets":
         from . import bench
         payload = {"cases": list(bench.ALL_CASES), "presets": {k: _json_safe(v) for k, v in bench.PRESETS.items()}}
+    elif uri == "mmvii-studio://batch-tasks":
+        from . import batch as batchmod
+        payload = {
+            "tasks": [k for k, _ in batchmod.SUPPORTED_TASKS],
+            "labels": dict(batchmod.TASK_LABELS),
+        }
     else:
         raise KeyError(f"Unknown resource URI: {uri!r}")
 
@@ -1094,6 +1703,16 @@ def _get_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "2) If aligned, call estimate_rig_extrinsics to verify inter-band lever arms and boresights. "
             "3) Calibrate Red and NIR bands with calibrate_reflectance using the panel images and DLS. "
             "4) Compute NDVI with evaluate_band_math and report summary statistics."
+        )
+    elif name == "full_mapping_and_volume_pipeline":
+        text = (
+            f"Run the end-to-end mapping, GIS, and reporting pipeline on {pdir}: "
+            "1) Call project_inspect to locate dense point clouds, orientations, and saved shapes. "
+            "2) Call classify_ground_points on the dense PLY, then build_dem for DSM (all classes) and DTM (classes=[2]). "
+            "3) Call generate_contours and build_mesh on the DSM. "
+            "4) Call build_ortho (setting multispectral=true and spectral_indices=['NDVI','NDRE'] if multi-band). "
+            "5) Call manage_shapes(action='list') and measure_stockpile_volume / measure_elevation_profile on any polygons/polylines. "
+            "6) Call generate_pdf_report and summarize all generated deliverables and metrics."
         )
     else:
         raise KeyError(f"Unknown prompt: {name!r}")
