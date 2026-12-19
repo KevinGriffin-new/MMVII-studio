@@ -32,12 +32,17 @@ from typing import Callable, Sequence
 import numpy as np
 from PIL import Image
 
+from . import dense as densemod
+from . import geodata
 from . import lens as lensmod
 from . import mmvii_ori
 from . import ortho as orthomod
 from . import quality as qualmod
 from . import reflectance as reflmod
+from . import rig as rigmod
+from . import shapes as shapesmod
 from . import tiepoints as tpmod
+from .exif import ImageInfo
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,14 @@ class Preset:
     ortho_grid: int
     refl_frames: int
     refl_size: tuple[int, int]
+    ground_pts: int
+    ground_grid_span: float
+    dem_pts: int
+    dem_res: float
+    vol_dem_size: int
+    ms_captures: int
+    ms_img_size: tuple[int, int]
+    ms_ortho_grid: int
     # Generous wall-clock CI budgets (seconds). Tuned to catch algorithmic regressions
     # (e.g. accidental O(N^2) or unvectorized loops) without flaking on shared runners.
     budgets_s: dict[str, float]
@@ -77,6 +90,14 @@ PRESETS: dict[str, Preset] = {
         ortho_grid=200,
         refl_frames=4,
         refl_size=(640, 480),
+        ground_pts=40_000,
+        ground_grid_span=100.0,
+        dem_pts=30_000,
+        dem_res=1.0,
+        vol_dem_size=256,
+        ms_captures=4,
+        ms_img_size=(160, 160),
+        ms_ortho_grid=160,
         budgets_s={
             "quality": 5.0,
             "track_build": 2.0,
@@ -85,6 +106,10 @@ PRESETS: dict[str, Preset] = {
             "mmvii_ori_io": 2.0,
             "ortho_diff": 4.0,
             "reflectance": 2.0,
+            "ground_class": 3.0,
+            "dem_contours": 3.0,
+            "stockpile_vol": 2.0,
+            "ms_ortho": 5.0,
         },
     ),
     "ci": Preset(
@@ -102,6 +127,14 @@ PRESETS: dict[str, Preset] = {
         ortho_grid=400,
         refl_frames=12,
         refl_size=(1280, 960),
+        ground_pts=250_000,
+        ground_grid_span=250.0,
+        dem_pts=120_000,
+        dem_res=0.5,
+        vol_dem_size=512,
+        ms_captures=4,
+        ms_img_size=(240, 240),
+        ms_ortho_grid=300,
         budgets_s={
             "quality": 8.0,
             "track_build": 4.0,
@@ -110,6 +143,10 @@ PRESETS: dict[str, Preset] = {
             "mmvii_ori_io": 4.0,
             "ortho_diff": 8.0,
             "reflectance": 4.0,
+            "ground_class": 6.0,
+            "dem_contours": 6.0,
+            "stockpile_vol": 4.0,
+            "ms_ortho": 8.0,
         },
     ),
     "medium": Preset(
@@ -127,6 +164,14 @@ PRESETS: dict[str, Preset] = {
         ortho_grid=800,
         refl_frames=40,
         refl_size=(1280, 960),
+        ground_pts=1_000_000,
+        ground_grid_span=500.0,
+        dem_pts=400_000,
+        dem_res=0.5,
+        vol_dem_size=1024,
+        ms_captures=9,
+        ms_img_size=(400, 400),
+        ms_ortho_grid=600,
         budgets_s={
             "quality": 25.0,
             "track_build": 15.0,
@@ -135,6 +180,10 @@ PRESETS: dict[str, Preset] = {
             "mmvii_ori_io": 10.0,
             "ortho_diff": 20.0,
             "reflectance": 10.0,
+            "ground_class": 15.0,
+            "dem_contours": 15.0,
+            "stockpile_vol": 10.0,
+            "ms_ortho": 25.0,
         },
     ),
     "large": Preset(
@@ -152,6 +201,14 @@ PRESETS: dict[str, Preset] = {
         ortho_grid=1500,
         refl_frames=120,
         refl_size=(1600, 1200),
+        ground_pts=4_000_000,
+        ground_grid_span=800.0,
+        dem_pts=1_500_000,
+        dem_res=0.5,
+        vol_dem_size=2048,
+        ms_captures=16,
+        ms_img_size=(640, 480),
+        ms_ortho_grid=1000,
         budgets_s={
             "quality": 90.0,
             "track_build": 60.0,
@@ -160,6 +217,10 @@ PRESETS: dict[str, Preset] = {
             "mmvii_ori_io": 30.0,
             "ortho_diff": 60.0,
             "reflectance": 30.0,
+            "ground_class": 45.0,
+            "dem_contours": 45.0,
+            "stockpile_vol": 30.0,
+            "ms_ortho": 75.0,
         },
     ),
 }
@@ -172,6 +233,10 @@ ALL_CASES: tuple[str, ...] = (
     "mmvii_ori_io",
     "ortho_diff",
     "reflectance",
+    "ground_class",
+    "dem_contours",
+    "stockpile_vol",
+    "ms_ortho",
 )
 
 
@@ -538,6 +603,174 @@ def _bench_reflectance(preset: Preset, _work: Path) -> BenchResult:
     )
 
 
+def _bench_ground_class(preset: Preset, _work: Path) -> BenchResult:
+    rng = np.random.default_rng(505)
+    n = preset.ground_pts
+    span = preset.ground_grid_span
+    x = rng.uniform(0.0, span, size=n)
+    y = rng.uniform(0.0, span, size=n)
+    z = 100.0 + 0.03 * x + 0.02 * y + rng.normal(0.0, 0.08, size=n)
+    # Two synthetic buildings + a cluster of trees above ground
+    b1 = (x > span * 0.2) & (x < span * 0.35) & (y > span * 0.25) & (y < span * 0.42)
+    b2 = (x > span * 0.6) & (x < span * 0.72) & (y > span * 0.55) & (y < span * 0.70)
+    z = np.where(b1, z + 10.0, np.where(b2, z + 7.5, z))
+    xyz = np.column_stack([x, y, z])
+    cfg = densemod.GroundClassConfig(cell_size_m=32.0, grid_step_m=1.0, max_distance_m=1.0)
+
+    def run() -> str:
+        cls = densemod.classify_ground_numpy(xyz, cfg)
+        ng = int(np.sum(cls == densemod.ASPRS_GROUND))
+        return f"ground={ng:,}/{n:,}"
+
+    return _measure(
+        "ground_class",
+        f"{n:,} pts ({int(span)}x{int(span)}m PMF)",
+        n / 1e3,
+        "kpt",
+        preset.budgets_s.get("ground_class"),
+        run,
+    )
+
+
+def _bench_dem_contours(preset: Preset, work: Path) -> BenchResult:
+    from pyproj import CRS
+
+    rng = np.random.default_rng(606)
+    n = preset.dem_pts
+    span = 120.0
+    x = 500_000.0 + rng.uniform(0.0, span, size=n)
+    y = 5_455_000.0 + rng.uniform(0.0, span, size=n)
+    z = (
+        100.0
+        + 6.0 * np.sin((x - 500_000.0) * 0.06) * np.cos((y - 5_455_000.0) * 0.06)
+        + 0.04 * (x - 500_000.0)
+    )
+    ply_path = densemod.write_ply(work / "dem_cloud.ply", np.column_stack([x, y, z]))
+    out_dir = work / "dem_out"
+    cnt_path = out_dir / "contours.geojson"
+    crs = CRS.from_epsg(32610)
+    dcfg = densemod.DemConfig(label="DSM", resolution=preset.dem_res, aggregation="max", interpolate=True)
+    ccfg = densemod.ContourConfig(interval=1.0)
+
+    def run() -> str:
+        res = densemod.build_dem_from_cloud(ply_path, out_dir, crs, dcfg)
+        tif = res.get("DSM").path(res.out_dir, "tif")
+        cres = densemod.generate_contours(tif, cnt_path, ccfg, provider="native")
+        return f"{cres['feature_count']} contours"
+
+    return _measure(
+        "dem_contours",
+        f"{n:,} pts -> {preset.dem_res}m DSM + contours",
+        n / 1e3,
+        "kpt",
+        preset.budgets_s.get("dem_contours"),
+        run,
+    )
+
+
+def _bench_stockpile_vol(preset: Preset, work: Path) -> BenchResult:
+    sz = preset.vol_dem_size
+    x0, y0 = 500_000.0, 5_455_000.0
+    gsd = 0.25
+    xs = x0 + (np.arange(sz) + 0.5) * gsd
+    ys = y0 + (sz - np.arange(sz) - 0.5) * gsd
+    gx, gy = np.meshgrid(xs, ys)
+    cx, cy = x0 + sz * gsd * 0.5, y0 + sz * gsd * 0.5
+    rad = sz * gsd * 0.28
+    dist = np.hypot(gx - cx, gy - cy)
+    dem_arr = (100.0 + 0.02 * (gx - x0) + np.maximum(0.0, 6.0 * (1.0 - dist / rad))).astype(np.float32)
+    dem_tif = work / "vol_dsm.tif"
+    geodata.write_geotiff(dem_tif, dem_arr, (x0, x0 + sz * gsd, y0, y0 + sz * gsd), 32610)
+
+    pad = rad * 1.15
+    poly = [(cx - pad, cy - pad), (cx + pad, cy - pad), (cx + pad, cy + pad), (cx - pad, cy + pad)]
+    line = [(cx - pad, cy), (cx + pad, cy)]
+
+    def run() -> str:
+        vol = shapesmod.compute_stockpile_volume(dem_tif, poly, base_mode="best_fit_plane")
+        prof = shapesmod.sample_elevation_profile(dem_tif, line, n_samples=250)
+        return f"cut={vol.cut_volume:.1f} m3, len={prof.length_3d:.1f} m"
+
+    mpx = (sz * sz) / 1e6
+    return _measure(
+        "stockpile_vol",
+        f"{sz}x{sz} DEM volume + profile",
+        mpx,
+        "Mpx",
+        preset.budgets_s.get("stockpile_vol"),
+        run,
+    )
+
+
+def _bench_ms_ortho(preset: Preset, work: Path) -> BenchResult:
+    from pyproj import CRS
+
+    root = work / "ms_ortho"
+    root.mkdir(parents=True, exist_ok=True)
+    w, h = preset.ms_img_size
+    n_caps = preset.ms_captures
+    cols = max(2, int(round(n_caps ** 0.5)))
+    x0, y0, z0 = 500_000.0, 5_455_000.0, 100.0
+    cal = lensmod.Calibration("MSCam", width=w, height=h, f=float(w) * 0.9, k1=-0.015)
+    R_nadir = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    band_defs = [
+        ("Blue", 1, 0.08, 0.20, (0.0, 0.0, 0.0)),
+        ("Green", 2, 0.16, 0.24, (0.03, 0.0, 0.0)),
+        ("Red", 3, 0.07, 0.28, (-0.03, 0.02, 0.0)),
+        ("RedEdge", 5, 0.30, 0.26, (0.02, -0.02, 0.0)),
+        ("NIR", 4, 0.62, 0.27, (-0.02, -0.02, 0.0)),
+    ]
+    rng = np.random.default_rng(707)
+    base_tex = rng.uniform(0.92, 1.08, size=(h, w)).astype(np.float32)
+
+    poses: list[mmvii_ori.MMVIICameraPose] = []
+    images: list[ImageInfo] = []
+    for ci in range(n_caps):
+        rr, cc = divmod(ci, cols)
+        cm = (x0 + 20.0 + cc * 25.0, y0 + 20.0 + rr * 25.0, z0 + 60.0)
+        for bname, ms_idx, veg_r, soil_r, lever in band_defs:
+            fname = f"IMG_{ci + 1:04d}_{ms_idx}.tif"
+            # Left half vegetation, right half bare soil
+            val = np.where(np.arange(w)[None, :] < w // 2, veg_r, soil_r).astype(np.float32) * base_tex
+            u16 = np.clip(np.rint(val * reflmod.REFLECTANCE_U16_SCALE), 0, 65535).astype(np.uint16)
+            Image.fromarray(u16).save(root / fname)
+            ext = rigmod.SlaveExtrinsics("Blue", bname, n_caps, lever, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+            c_cam, r_cam = (cm, R_nadir) if bname == "Blue" else rigmod.slave_pose_from_master(cm, R_nadir, ext)
+            poses.append(mmvii_ori.MMVIICameraPose(fname, "MSCam", c_cam, r_cam))
+            images.append(ImageInfo(path=fname, band=bname, band_index=ms_idx, width=w, height=h, lon=-123.0, lat=49.25, alt=cm[2]))
+
+    ori_dir = root / "MMVII-PhgrProj" / "Ori" / "MSOri"
+    mmvii_ori.write_orientation(ori_dir, mmvii_ori.MMVIIOrientation("MSOri", ori_dir, poses, {"MSCam": cal}))
+
+    span = max((cols - 1) * 25.0 + 70.0, 70.0)
+    gsd = span / float(preset.ms_ortho_grid)
+    crs = CRS.from_epsg(32610)
+    settings = orthomod.OrthoSettings(
+        dem=None,
+        dem_label="msbench",
+        height=z0,
+        resolution=gsd,
+        resampling=orthomod.RESAMPLING[1],
+        multispectral=True,
+        use_reflectance=False,
+        spectral_indices=("NDVI", "NDRE"),
+    )
+
+    def run() -> str:
+        res = orthomod.orthorectify_multispectral(ori_dir, root, crs, images, settings)
+        return f"{len(res.products)} products"
+
+    mpx_est = (preset.ms_ortho_grid * preset.ms_ortho_grid * 5) / 1e6
+    return _measure(
+        "ms_ortho",
+        f"{n_caps} caps x 5 bands -> ~{preset.ms_ortho_grid}x{preset.ms_ortho_grid} + NDVI/NDRE",
+        mpx_est,
+        "Mpx",
+        preset.budgets_s.get("ms_ortho"),
+        run,
+    )
+
+
 _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "quality": _bench_quality,
     "track_build": _bench_track_build,
@@ -546,6 +779,10 @@ _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "mmvii_ori_io": _bench_mmvii_ori_io,
     "ortho_diff": _bench_ortho_diff,
     "reflectance": _bench_reflectance,
+    "ground_class": _bench_ground_class,
+    "dem_contours": _bench_dem_contours,
+    "stockpile_vol": _bench_stockpile_vol,
+    "ms_ortho": _bench_ms_ortho,
 }
 
 

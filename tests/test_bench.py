@@ -85,3 +85,102 @@ def test_bench_suite_cli_reports_and_regression_check(tmp_path):
     assert len(regs) == 3
     md_cmp = bench.format_markdown(report, faster_base)
     assert "vs Baseline" in md_cmp
+
+
+def test_morph_min_2d_van_herk_matches_naive_exact():
+    """O(H*W) van Herk / Gil-Werman _morph_min_2d must match naive O(H*W*r) sliding min exactly,
+    including NaNs, all-NaN rows, and radii >= width."""
+    from mmvii_studio import dense as densemod
+
+    def naive_min_2d(grid: np.ndarray, r: int) -> np.ndarray:
+        if r <= 0:
+            return grid.copy()
+        tmp = grid.copy()
+        for d in range(1, r + 1):
+            left = np.full_like(grid, np.nan)
+            left[:, d:] = grid[:, :-d]
+            right = np.full_like(grid, np.nan)
+            right[:, :-d] = grid[:, d:]
+            tmp = np.fmin(tmp, np.fmin(left, right))
+        out = tmp.copy()
+        for d in range(1, r + 1):
+            up = np.full_like(tmp, np.nan)
+            up[d:, :] = tmp[:-d, :]
+            down = np.full_like(tmp, np.nan)
+            down[:-d, :] = tmp[d:, :]
+            out = np.fmin(out, np.fmin(up, down))
+        return out
+
+    rng = np.random.default_rng(42)
+    grid = rng.normal(100.0, 5.0, size=(37, 29)).astype(np.float32)
+    # Inject sparse NaNs + an entire NaN row + NaN corner
+    grid[rng.random(grid.shape) < 0.12] = np.nan
+    grid[5, :] = np.nan
+    grid[0, 0] = np.nan
+
+    for radius in (0, 1, 2, 5, 13, 28, 40):
+        got = densemod._morph_min_2d(grid, radius)
+        ref = naive_min_2d(grid, radius)
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(ref))
+        ok = np.isfinite(ref)
+        np.testing.assert_allclose(got[ok], ref[ok], rtol=0.0, atol=1e-6)
+
+
+def test_ncc_shift_fft_matches_direct_loop_exact():
+    """FFT + summed-area-table _ncc_shift must match direct nested-loop NCC to machine precision."""
+    from mmvii_studio import ortho as orthomod
+
+    def naive_ncc(a: np.ndarray, b: np.ndarray, search: int):
+        n = a.shape[0]
+        core = slice(search, n - search)
+        ta = a[core, core].astype(np.float64)
+        ta = ta - ta.mean()
+        na = float(np.sqrt((ta * ta).sum()))
+        if na == 0.0:
+            return None
+        scores = np.full((2 * search + 1, 2 * search + 1), -1.0)
+        for i in range(-search, search + 1):
+            for j in range(-search, search + 1):
+                tb = b[search + i:n - search + i, search + j:n - search + j].astype(np.float64)
+                tb = tb - tb.mean()
+                nb = float(np.sqrt((tb * tb).sum()))
+                if nb > 0:
+                    scores[i + search, j + search] = float((ta * tb).sum() / (na * nb))
+        i, j = np.unravel_index(np.argmax(scores), scores.shape)
+        def refine(m1, c, p1):
+            d = m1 - 2 * c + p1
+            return 0.5 * (m1 - p1) / d if d < 0 else 0.0
+        di = refine(scores[i - 1, j], scores[i, j], scores[i + 1, j]) if 0 < i < 2 * search else 0.0
+        dj = refine(scores[i, j - 1], scores[i, j], scores[i, j + 1]) if 0 < j < 2 * search else 0.0
+        return i - search + di, j - search + dj, float(scores[i, j])
+
+    rng = np.random.default_rng(7)
+    base = rng.normal(120.0, 35.0, size=(48, 48)).astype(np.float32)
+    shifted = np.roll(np.roll(base, 3, axis=0), -2, axis=1) + rng.normal(0.0, 1.5, size=(48, 48)).astype(np.float32)
+
+    got = orthomod._ncc_shift(base, shifted, 6)
+    ref = naive_ncc(base, shifted, 6)
+    assert got is not None and ref is not None
+    assert got[0] == pytest.approx(ref[0], abs=1e-11)
+    assert got[1] == pytest.approx(ref[1], abs=1e-11)
+    assert got[2] == pytest.approx(ref[2], abs=1e-11)
+
+    # Flat constant patch returns None cleanly
+    flat = np.full((48, 48), 42.0, dtype=np.float32)
+    assert orthomod._ncc_shift(flat, shifted, 6) is None
+
+
+def test_phase5_to_7_benchmarks_small(tmp_path):
+    """Run all 4 new Phase 5-7 benchmark cases on the small preset with budget checks."""
+    jout = tmp_path / "p57.json"
+    rc = bench.main([
+        "--preset", "small",
+        "--only", "ground_class,dem_contours,stockpile_vol,ms_ortho",
+        "--check-budgets",
+        "--json-out", str(jout),
+    ])
+    assert rc == 0
+    rep = json.loads(jout.read_text(encoding="utf-8"))
+    assert rep["all_budgets_passed"] is True
+    assert [r["name"] for r in rep["results"]] == ["ground_class", "dem_contours", "stockpile_vol", "ms_ortho"]
+

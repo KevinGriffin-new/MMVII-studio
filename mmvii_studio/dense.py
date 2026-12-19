@@ -455,27 +455,37 @@ class GroundClassConfig:
     grid_step_m: float = 0.0  # 0 = auto (~cell_size / 25, clamped to [0.5, 5.0])
 
 
+def _sliding_min_1d_axis1(arr: np.ndarray, radius: int) -> np.ndarray:
+    """Exact O(H*W) 1D sliding minimum along axis 1 via van Herk / Gil-Werman prefix-suffix blocks.
+
+    Expects NaNs already replaced with ``+inf`` so ``np.minimum.accumulate`` runs in tight C loops.
+    """
+    h, w = arr.shape
+    if w == 0 or radius <= 0:
+        return arr.copy()
+    win = 2 * radius + 1
+    if radius >= w - 1:
+        return np.broadcast_to(arr.min(axis=1, keepdims=True), (h, w)).copy()
+    total = w + 2 * radius
+    rem = (-total) % win
+    padded = np.full((h, total + rem), np.inf, dtype=arr.dtype)
+    padded[:, radius:radius + w] = arr
+    n_blocks = padded.shape[1] // win
+    blocks = padded.reshape(h, n_blocks, win)
+    g = np.minimum.accumulate(blocks, axis=2).reshape(h, -1)
+    h_suf = np.minimum.accumulate(blocks[:, :, ::-1], axis=2)[:, :, ::-1].reshape(h, -1)
+    return np.minimum(h_suf[:, :w], g[:, win - 1:win - 1 + w])
+
+
 def _morph_min_2d(grid: np.ndarray, radius: int) -> np.ndarray:
-    """Separable 2D sliding minimum ignoring NaNs (pure NumPy, O(H*W*radius))."""
+    """Separable 2D sliding minimum ignoring NaNs (pure NumPy, exact O(H*W) independent of radius)."""
     if radius <= 0:
         return grid.copy()
-    h, w = grid.shape
-    # Horizontal pass
-    tmp = grid.copy()
-    for d in range(1, radius + 1):
-        left = np.full_like(grid, np.nan)
-        left[:, d:] = grid[:, :-d]
-        right = np.full_like(grid, np.nan)
-        right[:, :-d] = grid[:, d:]
-        tmp = np.fmin(tmp, np.fmin(left, right))
-    # Vertical pass
-    out = tmp.copy()
-    for d in range(1, radius + 1):
-        up = np.full_like(tmp, np.nan)
-        up[d:, :] = tmp[:-d, :]
-        down = np.full_like(tmp, np.nan)
-        down[:-d, :] = tmp[d:, :]
-        out = np.fmin(out, np.fmin(up, down))
+    work = np.where(np.isfinite(grid), grid, np.inf)
+    horiz = _sliding_min_1d_axis1(work, radius)
+    vert = _sliding_min_1d_axis1(np.ascontiguousarray(horiz.T), radius).T
+    out = np.ascontiguousarray(vert)
+    out[~np.isfinite(out)] = np.nan
     return out
 
 
@@ -487,23 +497,28 @@ def _morph_max_2d(grid: np.ndarray, radius: int) -> np.ndarray:
 def _fill_grid_nan(grid: np.ndarray, max_passes: int = 32) -> np.ndarray:
     """Iterative 4-neighbour mean diffusion to fill NaN cells in a DEM / ground surface."""
     g = grid.astype(np.float32, copy=True)
+    h, w = g.shape
+    acc = np.empty_like(g)
+    cnt = np.empty_like(g)
     for _ in range(max_passes):
-        missing = ~np.isfinite(g)
+        finite = np.isfinite(g)
+        missing = ~finite
         if not missing.any():
             break
-        acc = np.zeros_like(g)
-        cnt = np.zeros_like(g)
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            s = np.full_like(g, np.nan)
-            ys = slice(max(0, dy), g.shape[0] + min(0, dy))
-            xs = slice(max(0, dx), g.shape[1] + min(0, dx))
-            yd = slice(max(0, -dy), g.shape[0] + min(0, -dy))
-            xd = slice(max(0, -dx), g.shape[1] + min(0, -dx))
-            s[yd, xd] = g[ys, xs]
-            ok = np.isfinite(s)
-            acc[ok] += s[ok]
-            cnt[ok] += 1.0
-        fill = missing & (cnt > 0)
+        acc.fill(0.0)
+        cnt.fill(0.0)
+        val = np.where(finite, g, np.float32(0.0))
+        if h > 1:
+            acc[1:, :] += val[:-1, :]
+            cnt[1:, :] += finite[:-1, :]
+            acc[:-1, :] += val[1:, :]
+            cnt[:-1, :] += finite[1:, :]
+        if w > 1:
+            acc[:, 1:] += val[:, :-1]
+            cnt[:, 1:] += finite[:, :-1]
+            acc[:, :-1] += val[:, 1:]
+            cnt[:, :-1] += finite[:, 1:]
+        fill = missing & (cnt > 0.0)
         if not fill.any():
             break
         g[fill] = acc[fill] / cnt[fill]
