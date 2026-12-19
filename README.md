@@ -354,7 +354,7 @@ Tagged releases (`v*`) and manual runs of `.github/workflows/release.yml` build:
   **Homebrew Cask** (`Casks/mmvii-studio.rb`).
 - Self-contained offline wheelhouse tarballs (`mmvii-studio-<ver>-macos-arm64.tar.gz`,
   `mmvii-studio-<ver>-linux-x86_64.tar.gz`) paired with a **Homebrew Formula**
-  (`Formula/mmvii-studio.rb`), live smoke-tested with `brew install` + `brew test` on `macos-14`.
+  (`Formula/mmvii-studio.rb`), live smoke-tested with `brew install` + `brew test` on `macos-latest`.
 
 Once a release tag (e.g. `v0.1.0`) is published:
 
