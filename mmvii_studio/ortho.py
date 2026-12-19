@@ -444,6 +444,16 @@ def estimate_color_gains(
 
 # ---------------- the ortho ----------------
 
+PLANAR_PRESETS: tuple[tuple[str, str], ...] = (
+    ("top_xy", "Top / Geographic (XY)"),
+    ("front_xz", "Front Facade (XZ)"),
+    ("back_xz", "Back Facade (XZ flipped)"),
+    ("right_yz", "Side Facade (YZ)"),
+    ("left_yz", "Side Facade (YZ flipped)"),
+    ("best_fit", "Best-Fit Camera / Cloud Plane"),
+)
+
+
 @dataclass
 class OrthoSettings:
     dem: Path | None = None  # GeoTIFF in the project CRS; None: a level plane at `height`
@@ -461,6 +471,8 @@ class OrthoSettings:
     use_reflectance: bool = False  # Substitute calibrated 16-bit reflectance TIFFs when present
     reflectance_dir: Path | None = None  # Defaults to <root>/Studio-Reflectance
     spectral_indices: tuple[str, ...] = ()  # e.g. ("NDVI", "NDRE", "GNDVI") or "Name=expr"
+    projection_plane: str = "top_xy"  # "top_xy" (standard DEM/nadir) or "front_xz"/"back_xz"/"right_yz"/"left_yz"/"best_fit"
+    cloud_ply: Path | None = None  # Optional 3D PLY cloud for relief-corrected vertical/planar facade ortho
 
 
 def _slug(label: str) -> str:
@@ -491,11 +503,20 @@ def orthorectify_mmvii(ori_dir: Path, root: Path, crs: CRS, settings: OrthoSetti
                        extrinsics: list[rigmod.SlaveExtrinsics] | None = None) -> ms.ProductsResult:
     """Orthorectify images directly from an MMVII orientation folder (``Ori-PerspCentral-*.xml``).
 
+    When ``settings.projection_plane`` is a non-top facade plane (e.g. ``'front_xz'``,
+    ``'right_yz'``, ``'best_fit'``), dispatches to :func:`orthorectify_planar`.
     When ``settings.multispectral`` is True and ``images`` is provided, dispatches to
     :func:`orthorectify_multispectral` to project all synchronized rig bands onto shared
     master seamlines and compute requested spectral index rasters.
     """
     s = settings or OrthoSettings()
+    plane_key = (s.projection_plane or "top_xy").strip().lower()
+    if plane_key not in ("", "top_xy", "xy"):
+        return orthorectify_planar(
+            ori_dir, root, crs, plane=plane_key, settings=s,
+            cloud_ply=s.cloud_ply, image_paths=image_paths,
+            on_log=on_log, cancelled=cancelled,
+        )
     if s.multispectral and images:
         return orthorectify_multispectral(
             ori_dir, root, crs, images, settings=s, extrinsics=extrinsics,
@@ -1580,6 +1601,351 @@ def orthorectify_multispectral(
         f"{100 * covered.mean():.0f}% covered → {out / ortho_product['files']['tif']}"
     )
     return read_studio(ori_dir)
+
+
+# ---------------- planar / vertical-facade orthomosaic projection (Phase 8B) ----------------
+
+@dataclass(frozen=True)
+class OrthoPlane:
+    """Orthonormal 3D projection plane for building-facade and arbitrary planar orthomosaics.
+
+    Defines a right-handed local frame ``(u_axis, v_axis, normal)`` rooted at ``origin``:
+      - ``u_axis``: horizontal right along the facade (+X in output ortho)
+      - ``v_axis``: vertical up along the facade (+Y in output ortho; image row 0 is top)
+      - ``normal``: ``u_axis × v_axis`` pointing outward toward the cameras (+depth)
+    """
+    name: str
+    origin: tuple[float, float, float]
+    u_axis: tuple[float, float, float]
+    v_axis: tuple[float, float, float]
+    normal: tuple[float, float, float]
+
+    def basis_matrix(self) -> np.ndarray:
+        """3×3 orthogonal matrix ``Q`` whose rows are ``[u_axis; v_axis; normal]``."""
+        return np.vstack([self.u_axis, self.v_axis, self.normal]).astype(np.float64)
+
+    def world_to_plane(self, pts_xyz: np.ndarray) -> np.ndarray:
+        """Map ``(N, 3)`` or ``(3,)`` world points into ``(u, v, depth)`` plane coordinates."""
+        pts = np.asarray(pts_xyz, dtype=np.float64)
+        o = np.asarray(self.origin, dtype=np.float64)
+        Q = self.basis_matrix()
+        if pts.ndim == 1:
+            return Q @ (pts - o)
+        return (pts - o) @ Q.T
+
+    def plane_to_world(self, u: np.ndarray | float, v: np.ndarray | float, d: np.ndarray | float = 0.0) -> np.ndarray:
+        """Map plane coordinates ``(u, v, d)`` back into 3D world coordinates."""
+        o = np.asarray(self.origin, dtype=np.float64)
+        Q = self.basis_matrix()
+        if np.ndim(u) == 0 and np.ndim(v) == 0 and np.ndim(d) == 0:
+            return o + Q.T @ np.array([float(u), float(v), float(d)], dtype=np.float64)
+        uvd = np.column_stack([np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64),
+                               np.broadcast_to(np.asarray(d, dtype=np.float64), np.shape(u))])
+        return o + uvd @ Q
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "origin": list(self.origin),
+            "u_axis": list(self.u_axis),
+            "v_axis": list(self.v_axis),
+            "normal": list(self.normal),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "OrthoPlane":
+        return cls(
+            name=str(d.get("name", "Custom")),
+            origin=tuple(float(x) for x in d["origin"][:3]),
+            u_axis=tuple(float(x) for x in d["u_axis"][:3]),
+            v_axis=tuple(float(x) for x in d["v_axis"][:3]),
+            normal=tuple(float(x) for x in d["normal"][:3]),
+        )
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    if n < 1e-12:
+        raise OrthoError("Degenerate plane axes (collinear or coincident points)")
+    return v / n
+
+
+def plane_from_three_points(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    p2: tuple[float, float, float],
+    *,
+    name: str = "Custom 3-Point",
+    camera_centers: np.ndarray | None = None,
+) -> OrthoPlane:
+    """Build an orthonormal :class:`OrthoPlane` from 3 non-collinear world points (Metashape Markers mode).
+
+    ``p0 -> p1`` sets horizontal ``+u`` (Right); ``p0 -> p2`` defines the plane and ``+v`` (Up),
+    orthogonalized via Gram-Schmidt; ``normal = u × v`` is flipped (with ``u``) if needed so
+    cameras lie on the ``+normal`` side.
+    """
+    a = np.asarray(p0, dtype=np.float64)
+    b = np.asarray(p1, dtype=np.float64)
+    c = np.asarray(p2, dtype=np.float64)
+    u = _unit(b - a)
+    v_raw = (c - a) - np.dot(c - a, u) * u
+    v = _unit(v_raw)
+    n = _unit(np.cross(u, v))
+    if camera_centers is not None and len(camera_centers):
+        mean_c = np.asarray(camera_centers, dtype=np.float64).mean(axis=0)
+        if float(np.dot(mean_c - a, n)) < 0.0:
+            # Flip normal & u so camera sits on +n while +v stays upright
+            n = -n
+            u = -u
+    return OrthoPlane(
+        name=name,
+        origin=(float(a[0]), float(a[1]), float(a[2])),
+        u_axis=(float(u[0]), float(u[1]), float(u[2])),
+        v_axis=(float(v[0]), float(v[1]), float(v[2])),
+        normal=(float(n[0]), float(n[1]), float(n[2])),
+    )
+
+
+def plane_from_preset(
+    preset: str,
+    cams: list[PosedCamera],
+    *,
+    points_xyz: np.ndarray | None = None,
+) -> OrthoPlane:
+    """Construct an :class:`OrthoPlane` from a named preset (``front_xz``, ``back_xz``,
+    ``right_yz``, ``left_yz``, ``top_xy``, or ``best_fit``)."""
+    key = (preset or "top_xy").strip().lower()
+    cam_centers = np.array([c.centre for c in cams], dtype=np.float64) if cams else np.zeros((1, 3))
+    cam_mean = cam_centers.mean(axis=0)
+
+    if points_xyz is not None and len(points_xyz) >= 3:
+        pts = np.asarray(points_xyz, dtype=np.float64)
+        origin = pts.mean(axis=0)
+    else:
+        pts = None
+        # Place reference plane ahead of the camera centroid along the mean viewing ray
+        if cams:
+            mean_view = np.mean([c.rot[:, 2] for c in cams], axis=0)
+            vnorm = float(np.linalg.norm(mean_view))
+            view_dir = mean_view / vnorm if vnorm > 1e-6 else np.array([0.0, 0.0, -1.0])
+            # Estimate standoff distance from camera baseline spread (or default 10 m)
+            spread = float(np.linalg.norm(cam_centers.max(axis=0) - cam_centers.min(axis=0)))
+            standoff = max(spread * 0.8, 5.0)
+            origin = cam_mean + view_dir * standoff
+        else:
+            origin = np.zeros(3, dtype=np.float64)
+
+    if key in ("top_xy", "xy"):
+        u, v, n = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+        label = "Top XY"
+    elif key in ("front_xz", "xz"):
+        u, v, n = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0])
+        label = "Front XZ"
+    elif key == "back_xz":
+        u, v, n = np.array([-1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])
+        label = "Back XZ"
+    elif key in ("right_yz", "yz"):
+        u, v, n = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0])
+        label = "Side YZ"
+    elif key == "left_yz":
+        u, v, n = np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([-1.0, 0.0, 0.0])
+        label = "Side YZ flipped"
+    elif key == "best_fit":
+        label = "Best-Fit Facade"
+        if pts is not None and len(pts) >= 3:
+            # SVD plane fit: smallest singular vector is the surface normal
+            centered = pts - origin
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+            n = _unit(vh[-1])
+            if float(np.dot(cam_mean - origin, n)) < 0.0:
+                n = -n
+        elif cams:
+            mean_view = np.mean([c.rot[:, 2] for c in cams], axis=0)
+            n = _unit(-mean_view)
+        else:
+            n = np.array([0.0, -1.0, 0.0])
+        # Keep +v aligned as closely as possible with world +Z (skyward) so facades render upright
+        up_ref = np.array([0.0, 0.0, 1.0]) if abs(float(n[2])) < 0.92 else np.array([0.0, 1.0, 0.0])
+        u = _unit(np.cross(up_ref, n))
+        v = _unit(np.cross(n, u))
+    else:
+        raise OrthoError(f"Unknown projection plane preset {preset!r}")
+
+    # Ensure cameras sit on the +normal side of the plane for axis-aligned presets too
+    if key in ("xz", "yz") and float(np.dot(cam_mean - origin, n)) < 0.0:
+        n = -n
+        u = -u
+
+    return OrthoPlane(
+        name=label,
+        origin=(float(origin[0]), float(origin[1]), float(origin[2])),
+        u_axis=(float(u[0]), float(u[1]), float(u[2])),
+        v_axis=(float(v[0]), float(v[1]), float(v[2])),
+        normal=(float(n[0]), float(n[1]), float(n[2])),
+    )
+
+
+def rasterize_facade_depth(
+    pts_xyz: np.ndarray,
+    plane: OrthoPlane,
+    out_tif: Path,
+    resolution: float,
+    *,
+    fill_holes: bool = True,
+) -> Path:
+    """Project a 3D point cloud onto ``plane`` and write a facade depth GeoTIFF ``d(u, v)``.
+
+    Takes the maximum signed depth ``d`` per cell (surface closest to the cameras), enabling
+    relief-corrected building-facade orthorectification and True-Ortho occlusion checking.
+    """
+    from . import dense as densemod
+
+    uvd = plane.world_to_plane(pts_xyz)
+    if len(uvd) == 0:
+        raise OrthoError("Point cloud is empty — cannot build facade depth map")
+    res = max(float(resolution), 1e-4)
+    umin, umax = float(uvd[:, 0].min()), float(uvd[:, 0].max())
+    vmin, vmax = float(uvd[:, 1].min()), float(uvd[:, 1].max())
+    left = float(np.floor(umin / res) * res)
+    top = float(np.ceil(vmax / res) * res)
+    cols = max(2, int(np.ceil((umax - left) / res)))
+    rows = max(2, int(np.ceil((top - vmin) / res)))
+    if rows * cols > MAX_CELLS:
+        raise OrthoError(f"Facade depth grid is {cols} × {rows} — increase pixel size")
+
+    ci = np.clip(np.floor((uvd[:, 0] - left) / res).astype(np.int32), 0, cols - 1)
+    ri = np.clip(np.floor((top - uvd[:, 1]) / res).astype(np.int32), 0, rows - 1)
+    flat = ri * cols + ci
+
+    grid = np.full(rows * cols, -np.inf, dtype=np.float64)
+    np.maximum.at(grid, flat, uvd[:, 2])
+    grid[~np.isfinite(grid)] = np.nan
+    arr = grid.reshape(rows, cols).astype(np.float32)
+    if fill_holes and np.isnan(arr).any():
+        arr = densemod._fill_grid_nan(arr, max_passes=24)
+
+    extent = (left, left + cols * res, top - rows * res, top)
+    out_tif = Path(out_tif)
+    out_tif.parent.mkdir(parents=True, exist_ok=True)
+    geodata.write_geotiff(out_tif, arr, extent, epsg=None)
+    return out_tif
+
+
+def _transform_camera_to_plane(cam: PosedCamera, plane: OrthoPlane) -> PosedCamera:
+    """Rigidly transform a world-frame ``PosedCamera`` into ``plane``'s orthonormal ``(u, v, n)`` frame.
+
+    Because ``Q = [u; v; n]`` is orthogonal (``Q^T Q = I``), the pinhole projection
+    ``R_p^T (P_p - C_p) == R_w^T (P_w - C_w)`` is an exact algebraic identity.
+    """
+    Q = plane.basis_matrix()
+    c_p = plane.world_to_plane(np.asarray(cam.centre, dtype=np.float64))
+    r_p = Q @ np.asarray(cam.rot, dtype=np.float64)
+    return PosedCamera(
+        name=cam.name,
+        path=cam.path,
+        centre=(float(c_p[0]), float(c_p[1]), float(c_p[2])),
+        rot=r_p,
+        cal=cam.cal,
+        rot_frame="world",
+    )
+
+
+def orthorectify_planar(
+    ori_dir: Path,
+    root: Path,
+    crs: CRS,
+    plane: OrthoPlane | str = "best_fit",
+    settings: OrthoSettings | None = None,
+    *,
+    cloud_ply: Path | None = None,
+    image_paths: list[str] | None = None,
+    on_log=None,
+    cancelled=None,
+) -> ms.ProductsResult:
+    """Orthorectify terrestrial/oblique MMVII cameras onto an arbitrary 3D facade plane.
+
+    Supports axis-aligned planes (``'front_xz'``, ``'back_xz'``, ``'right_yz'``, ``'left_yz'``),
+    SVD ``'best_fit'`` facade planes, or custom 3-point :class:`OrthoPlane` instances. When
+    ``cloud_ply`` is supplied, projects the 3D cloud into a facade depth map so protruding
+    architectural relief (balconies, columns, recesses) is true-orthorectified with optional
+    ray-visibility occlusion checking.
+    """
+    from .project import LOCAL_METRIC_CRS
+
+    s = settings or OrthoSettings()
+    log = on_log or (lambda line: None)
+    ori_dir = Path(ori_dir)
+    root = Path(root)
+    ori = mmvii_ori.read_orientation(ori_dir)
+    world_cams, notes = cameras_from_mmvii(ori, root, image_paths=image_paths)
+    if not world_cams:
+        raise OrthoError(f"No usable cameras in {ori_dir}")
+
+    pts_xyz: np.ndarray | None = None
+    ply_p = cloud_ply or s.cloud_ply
+    if ply_p is not None and Path(ply_p).is_file():
+        pc = geodata.read_ply(Path(ply_p))
+        pts_xyz = pc.xyz
+
+    ortho_plane = (
+        plane if isinstance(plane, OrthoPlane)
+        else plane_from_preset(str(plane), world_cams, points_xyz=pts_xyz)
+    )
+    plane_cams = [_transform_camera_to_plane(c, ortho_plane) for c in world_cams]
+    # Keep only cameras on the +normal side of the facade plane
+    front_cams = [c for c in plane_cams if c.centre[2] > 1e-3]
+    if not front_cams:
+        raise OrthoError(f"No cameras lie in front (+normal side) of projection plane '{ortho_plane.name}'")
+
+    label = s.dem_label if (s.dem_label and s.dem_label != "DEM") else f"planar_{_slug(ortho_plane.name)}"
+    slug = _slug(label)
+    out_dir = studio_dir(ori_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    facade_dem: Path | None = None
+    if pts_xyz is not None and len(pts_xyz) >= 3:
+        res_depth = s.resolution or suggest_resolution(front_cams, 0.0)
+        facade_dem = rasterize_facade_depth(
+            pts_xyz, ortho_plane, out_dir / f"facade_depth_{slug}.tif", res_depth,
+        )
+        log(f"Rasterized facade relief depth map ({ortho_plane.name}) → {facade_dem.name}")
+
+    planar_settings = OrthoSettings(
+        dem=facade_dem,
+        dem_label=label,
+        height=0.0 if facade_dem is not None else float(s.height),
+        height_offset=float(s.height_offset) if facade_dem is not None else 0.0,
+        resolution=float(s.resolution),
+        resampling=s.resampling,
+        occlusion_check=bool(s.occlusion_check and facade_dem is not None),
+        occlusion_steps=s.occlusion_steps,
+        occlusion_tol=s.occlusion_tol,
+        color_balance=s.color_balance,
+        patches=list(s.patches),
+        projection_plane="top_xy",
+    )
+
+    log(f"Planar facade ortho ({ortho_plane.name}): {len(front_cams)} camera(s), origin={tuple(round(x, 3) for x in ortho_plane.origin)}")
+    res = _orthorectify_cameras(
+        front_cams, notes, ori_dir, LOCAL_METRIC_CRS, settings=planar_settings,
+        on_log=on_log, cancelled=cancelled,
+        label=f"MMVII {ori.name} ({ortho_plane.name})",
+        crs_name=f"Planar {ortho_plane.name} (m)",
+        band_names=[],
+    )
+
+    # Persist exact 3D OrthoPlane metadata into result.json for downstream inspection
+    rpath = out_dir / ms.RESULT
+    if rpath.is_file():
+        doc = json.loads(rpath.read_text(encoding="utf-8"))
+        for pr in doc.get("products", []):
+            if pr.get("kind") == "ortho" and pr.get("files", {}).get("tif") == f"ortho_{slug}.tif":
+                pr.setdefault("info", {})["plane"] = ortho_plane.to_dict()
+                if facade_dem is not None:
+                    pr["info"]["facade_depth_tif"] = facade_dem.name
+        rpath.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+        return read_studio(ori_dir)
+    return res
 
 
 def studio_dir(align_dir: Path) -> Path:

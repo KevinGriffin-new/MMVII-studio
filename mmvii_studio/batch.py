@@ -231,6 +231,8 @@ def _execute_step(root: Path, step: BatchStep, on_log: Callable[[str], None] | N
             multispectral=bool(p.get("multispectral", False)),
             use_reflectance=bool(p.get("use_reflectance", False)),
             spectral_indices=tuple(str(x) for x in p.get("spectral_indices", ())),
+            projection_plane=str(p.get("projection_plane", "top_xy")),
+            cloud_ply=_resolve_path(root, p.get("cloud_ply")),
         )
         imgs = [im.path for im in proj.images]
         res = orthomod.orthorectify_mmvii(
