@@ -23,10 +23,14 @@ from pathlib import Path
 import numpy as np
 from pyproj import CRS, Transformer
 
+from . import bands as bandsmod
 from . import geodata
 from . import lens as lensmod
 from . import metashape as ms
 from . import mmvii_ori
+from . import reflectance as reflmod
+from . import rig as rigmod
+from .exif import ImageInfo
 from .project import horizontal
 
 OUT_DIR = "Studio-Ortho"
@@ -437,6 +441,10 @@ class OrthoSettings:
     occlusion_tol: float = 0.25
     color_balance: bool = False  # Per-camera radiometric gain matching across seamlines
     patches: list[OrthoPatch] = field(default_factory=list)  # Manual Draw Patch overrides
+    multispectral: bool = False  # Orthorectify all rig bands together on shared master seamlines
+    use_reflectance: bool = False  # Substitute calibrated 16-bit reflectance TIFFs when present
+    reflectance_dir: Path | None = None  # Defaults to <root>/Studio-Reflectance
+    spectral_indices: tuple[str, ...] = ()  # e.g. ("NDVI", "NDRE", "GNDVI") or "Name=expr"
 
 
 def _slug(label: str) -> str:
@@ -462,12 +470,25 @@ def orthorectify(align_dir: Path, root: Path, crs: CRS, settings: OrthoSettings 
 
 
 def orthorectify_mmvii(ori_dir: Path, root: Path, crs: CRS, settings: OrthoSettings | None = None,
-                       image_paths: list[str] | None = None, on_log=None, cancelled=None) -> ms.ProductsResult:
-    """Orthorectify images directly from an MMVII orientation folder (``Ori-PerspCentral-*.xml``)."""
+                       image_paths: list[str] | None = None, on_log=None, cancelled=None,
+                       images: list[ImageInfo] | None = None,
+                       extrinsics: list[rigmod.SlaveExtrinsics] | None = None) -> ms.ProductsResult:
+    """Orthorectify images directly from an MMVII orientation folder (``Ori-PerspCentral-*.xml``).
+
+    When ``settings.multispectral`` is True and ``images`` is provided, dispatches to
+    :func:`orthorectify_multispectral` to project all synchronized rig bands onto shared
+    master seamlines and compute requested spectral index rasters.
+    """
+    s = settings or OrthoSettings()
+    if s.multispectral and images:
+        return orthorectify_multispectral(
+            ori_dir, root, crs, images, settings=s, extrinsics=extrinsics,
+            on_log=on_log, cancelled=cancelled,
+        )
     ori = mmvii_ori.read_orientation(Path(ori_dir))
     cams, notes = cameras_from_mmvii(ori, Path(root), image_paths=image_paths)
     return _orthorectify_cameras(
-        cams, notes, Path(ori_dir), crs, settings=settings, on_log=on_log, cancelled=cancelled,
+        cams, notes, Path(ori_dir), crs, settings=s, on_log=on_log, cancelled=cancelled,
         label=f"MMVII {ori.name}", crs_name=crs.name, band_names=[],
     )
 
@@ -916,6 +937,587 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
         if len(out) >= max_points:
             break
     return out
+
+
+# ---------------- multi-band multispectral rig orthorectification ----------------
+
+@dataclass
+class MultiBandCapture:
+    """One synchronized multi-band rig capture with master pose and per-band posed cameras."""
+    capture_id: str
+    master_band: str
+    master_cam: PosedCamera
+    band_cams: dict[str, PosedCamera]  # band_name -> PosedCamera (same capture instant)
+
+
+def resolve_reflectance_path(
+    image_path: Path,
+    band: str,
+    root: Path,
+    reflectance_dir: Path | None = None,
+) -> Path | None:
+    """Locate a calibrated 16-bit reflectance TIFF matching ``image_path`` if present."""
+    base = Path(reflectance_dir) if reflectance_dir is not None else (Path(root) / "Studio-Reflectance")
+    if not base.is_dir():
+        return None
+    stem = image_path.stem
+    name = image_path.name
+    for cand in (
+        base / band / f"{stem}_refl.tif",
+        base / f"{stem}_refl.tif",
+        base / band / name,
+        base / name,
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def parse_spectral_index_specs(specs: tuple[str, ...] | list[str]) -> list[tuple[str, str]]:
+    """Parse spectral index requests such as ``('NDVI', 'NDRE', 'Custom=(NIR-Green)/(NIR+Green)')``."""
+    preset_lower = {k.lower(): (k, v) for k, v in reflmod.INDEX_PRESETS.items()}
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in specs:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        if "=" in tok:
+            name, expr = tok.split("=", 1)
+            name, expr = name.strip(), expr.strip()
+            if name and expr and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append((name, expr))
+        elif tok.lower() in preset_lower:
+            name, expr = preset_lower[tok.lower()]
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                out.append((name, expr))
+        else:
+            raise OrthoError(
+                f"Unknown spectral index {tok!r}. Use a preset ({', '.join(reflmod.INDEX_PRESETS)}) "
+                "or 'Name=formula'."
+            )
+    return out
+
+
+def assemble_multispectral_captures(
+    ori: mmvii_ori.MMVIIOrientation,
+    images: list[ImageInfo],
+    root: Path,
+    *,
+    extrinsics: list[rigmod.SlaveExtrinsics] | None = None,
+    use_reflectance: bool = False,
+    reflectance_dir: Path | None = None,
+) -> tuple[list[MultiBandCapture], list[str], str, list[str], bool]:
+    """Assemble synchronized multi-band rig captures with exact or extrapolated slave poses.
+
+    Returns ``(captures, band_order, master_band, notes, reflectance_used)``.
+    """
+    root = Path(root)
+    notes: list[str] = []
+    raw_caps = bandsmod.group_captures(images)
+    if not raw_caps:
+        raise OrthoError("No images available to group into multispectral captures")
+
+    all_bands = sorted({b for bmap in raw_caps.values() for b in bmap}, key=bandsmod.band_sort_key)
+    non_rgb = [b for b in all_bands if b != "RGB"]
+    # On rigs like DJI Mavic 3M (Green/Red/RedEdge/NIR + RGB), build the multi-band stack
+    # from the narrow-band multispectral sensors so every band is 1-channel radiometric data.
+    band_order = non_rgb if len(non_rgb) >= 2 else all_bands
+    if len(band_order) < 2:
+        raise OrthoError(f"Multispectral orthomosaic needs at least 2 spectral bands (found {band_order})")
+
+    poses_by_name = ori.pose_by_image()
+
+    # Choose master band: band with the most poses in ori (ties broken by canonical order)
+    pose_counts = {
+        b: sum(
+            1 for bmap in raw_caps.values()
+            if b in bmap and Path(bmap[b].path).name in poses_by_name
+        )
+        for b in band_order
+    }
+    master_band = max(band_order, key=lambda b: (pose_counts[b], -band_order.index(b)))
+    if pose_counts[master_band] == 0:
+        raise OrthoError(f"No poses in MMVII orientation '{ori.name}' match any project multispectral image")
+
+    # Gather rig extrinsics: caller-supplied first, supplemented by auto-estimation from ori
+    ext_by_slave: dict[str, rigmod.SlaveExtrinsics] = {}
+    for ext in extrinsics or []:
+        if ext.master_band == master_band:
+            ext_by_slave[ext.slave_band] = ext
+    if len(ext_by_slave) < len(band_order) - 1:
+        for est in rigmod.estimate_rig_extrinsics(raw_caps, ori, master_band):
+            ext_by_slave.setdefault(est.slave_band, est)
+
+    # Infer a default calibration per band from posed images of that band (fallback to master)
+    band_cal: dict[str, lensmod.Calibration] = {}
+    for b in band_order:
+        for bmap in raw_caps.values():
+            im = bmap.get(b)
+            if im is None:
+                continue
+            pose = poses_by_name.get(Path(im.path).name)
+            if pose is not None:
+                cal = ori.calibration_for(pose)
+                if cal is not None:
+                    band_cal[b] = cal
+                    break
+        if b not in band_cal:
+            # Try matching calibration key containing band name (e.g. "Calib_NIR")
+            for cname, cal in ori.calibrations.items():
+                if b.lower() in cname.lower():
+                    band_cal[b] = cal
+                    break
+    master_fallback_cal = band_cal.get(master_band) or (
+        next(iter(ori.calibrations.values())) if ori.calibrations else None
+    )
+    if master_fallback_cal is None:
+        raise OrthoError(f"No camera calibrations found in {ori.folder}")
+
+    def _resolve_img(im: ImageInfo, band: str) -> tuple[Path, bool]:
+        raw_p = Path(im.path)
+        full = raw_p if raw_p.is_absolute() else (root / raw_p)
+        if use_reflectance:
+            refl_p = resolve_reflectance_path(full, band, root, reflectance_dir=reflectance_dir)
+            if refl_p is not None:
+                return refl_p, True
+        return full, False
+
+    captures: list[MultiBandCapture] = []
+    n_extrap = 0
+    n_refl = 0
+    n_total_band_imgs = 0
+    skipped_incomplete = 0
+
+    for cap_id, bmap in raw_caps.items():
+        if not all(b in bmap for b in band_order):
+            skipped_incomplete += 1
+            continue
+        m_im = bmap[master_band]
+        m_pose = poses_by_name.get(Path(m_im.path).name)
+        if m_pose is None:
+            continue
+        m_cal = ori.calibration_for(m_pose) or band_cal.get(master_band) or master_fallback_cal
+        m_path, m_is_refl = _resolve_img(m_im, master_band)
+        if not m_path.is_file():
+            continue
+        m_cam = PosedCamera(m_pose.image_key, m_path, m_pose.center, m_pose.rot, m_cal, rot_frame="world")
+
+        band_cams: dict[str, PosedCamera] = {master_band: m_cam}
+        n_total_band_imgs += 1
+        if m_is_refl:
+            n_refl += 1
+
+        ok_cap = True
+        for b in band_order:
+            if b == master_band:
+                continue
+            s_im = bmap[b]
+            s_path, s_is_refl = _resolve_img(s_im, b)
+            if not s_path.is_file():
+                ok_cap = False
+                break
+            s_pose = poses_by_name.get(Path(s_im.path).name)
+            if s_pose is not None:
+                s_cal = ori.calibration_for(s_pose) or band_cal.get(b) or master_fallback_cal
+                s_cam = PosedCamera(s_pose.image_key, s_path, s_pose.center, s_pose.rot, s_cal, rot_frame="world")
+            elif b in ext_by_slave:
+                s_center, s_rot = rigmod.slave_pose_from_master(m_pose.center, m_pose.rot, ext_by_slave[b])
+                s_cal = band_cal.get(b) or master_fallback_cal
+                s_cam = PosedCamera(Path(s_im.path).name, s_path, s_center, s_rot, s_cal, rot_frame="world")
+                n_extrap += 1
+            else:
+                # Zero-offset rigid fallback (same pose as master) with explicit warning note
+                s_cal = band_cal.get(b) or master_fallback_cal
+                s_cam = PosedCamera(Path(s_im.path).name, s_path, m_pose.center, m_pose.rot, s_cal, rot_frame="world")
+                n_extrap += 1
+            band_cams[b] = s_cam
+            n_total_band_imgs += 1
+            if s_is_refl:
+                n_refl += 1
+
+        if ok_cap:
+            captures.append(MultiBandCapture(cap_id, master_band, m_cam, band_cams))
+
+    if not captures:
+        raise OrthoError(
+            f"No complete multispectral captures found with all bands ({', '.join(band_order)}) "
+            f"and poses in '{ori.name}'"
+        )
+    if skipped_incomplete:
+        notes.append(f"Skipped {skipped_incomplete} incomplete capture(s) missing one or more bands")
+    if n_extrap:
+        notes.append(f"Computed {n_extrap} slave camera pose(s) via rigid rig lever-arm/boresight transform")
+    refl_used = bool(use_reflectance and n_refl > 0)
+    if use_reflectance:
+        if n_refl == n_total_band_imgs:
+            notes.append(f"Using calibrated 16-bit reflectance images ({n_refl}/{n_total_band_imgs})")
+        elif n_refl > 0:
+            notes.append(f"Partially using calibrated reflectance images ({n_refl}/{n_total_band_imgs}); missing bands fell back to raw")
+        else:
+            notes.append("Calibrated reflectance requested, but no matching *_refl.tif files were found — using raw bands")
+    return captures, band_order, master_band, notes, refl_used
+
+
+def orthorectify_multispectral(
+    ori_dir: Path,
+    root: Path,
+    crs: CRS,
+    images: list[ImageInfo],
+    settings: OrthoSettings | None = None,
+    *,
+    extrinsics: list[rigmod.SlaveExtrinsics] | None = None,
+    on_log=None,
+    cancelled=None,
+) -> ms.ProductsResult:
+    """Orthorectify ALL bands of a multispectral rig onto shared master-band seamlines.
+
+    Every ground cell ``(X, Y, Z)`` chooses one capture ``k`` via the master band (nearest-nadir
+    + optional DEM occlusion check + optional Draw Patch overrides). Each spectral band ``b``
+    then independently projects ``(X, Y, Z)`` through capture ``k``'s band-``b`` camera pose and
+    lens calibration so physical lever-arm parallax and per-lens distortion are eliminated and
+    all bands share exact capture seamlines.
+
+    Writes ``ortho_ms_<slug>.tif`` (``N_bands`` + alpha), preview, ``source_ms_<slug>.tif``,
+    ``seams_ms_<slug>.csv``, plus any requested spectral index GeoTIFFs (``NDVI``, ``NDRE``,
+    ``GNDVI``, ``SAVI``, or custom band-math formulas) into ``<ori_dir>/Studio-Ortho/``.
+    """
+    t0 = time.time()
+    s = settings or OrthoSettings(multispectral=True)
+    log = on_log or (lambda line: None)
+    ori_dir = Path(ori_dir)
+    root = Path(root)
+    ori = mmvii_ori.read_orientation(ori_dir)
+
+    captures, band_order, master_band, notes, refl_used = assemble_multispectral_captures(
+        ori, images, root, extrinsics=extrinsics,
+        use_reflectance=s.use_reflectance, reflectance_dir=s.reflectance_dir,
+    )
+    for n in notes:
+        log(n)
+
+    index_specs = parse_spectral_index_specs(s.spectral_indices)
+    hcrs = horizontal(crs)
+
+    if s.dem is not None:
+        dem = geodata.read_geotiff(Path(s.dem), geodata.DEM_NODATA, max_pixels=DEM_MAX_PIXELS)
+        if dem.epsg and hcrs.to_epsg() and dem.epsg != hcrs.to_epsg():
+            raise OrthoError(f"The DEM is in EPSG:{dem.epsg}, the project in EPSG:{hcrs.to_epsg()}: reproject first")
+        if not np.isfinite(dem.data).any():
+            raise OrthoError(f"{s.dem} has no valid elevations")
+        height = lambda x, y: dem.sample(x, y) + s.height_offset  # noqa: E731
+        ground = float(np.nanmedian(dem.data)) + s.height_offset
+    else:
+        dem = None
+        ground = s.height
+        height = lambda x, y: np.full_like(x, ground, dtype=float)  # noqa: E731
+
+    master_cams = [c.master_cam for c in captures]
+    for cap in captures:
+        for cam in cap.band_cams.values():
+            cam.prepare(None)
+    for cam in master_cams:
+        cam.footprint(ground)
+
+    res_out = s.resolution or suggest_resolution(master_cams, ground)
+    xs0 = min(c.bbox[0] for c in master_cams)
+    xs1 = max(c.bbox[1] for c in master_cams)
+    ys0 = min(c.bbox[2] for c in master_cams)
+    ys1 = max(c.bbox[3] for c in master_cams)
+    if dem is not None:
+        l, r_, b_, t_ = dem.extent
+        xs0, xs1, ys0, ys1 = max(xs0, l), min(xs1, r_), max(ys0, b_), min(ys1, t_)
+    if xs0 >= xs1 or ys0 >= ys1:
+        raise OrthoError("The cameras' footprints do not overlap the DEM")
+
+    left = float(np.floor(xs0 / res_out) * res_out)
+    top = float(np.ceil(ys1 / res_out) * res_out)
+    cols = max(1, int(np.ceil((xs1 - left) / res_out)))
+    rows = max(1, int(np.ceil((top - ys0) / res_out)))
+    n_bands = len(band_order)
+    if rows * cols * n_bands > MAX_CELLS * 2:
+        raise OrthoError(f"Multispectral ortho grid is {cols} × {rows} × {n_bands} — choose a larger pixel size")
+
+    # Determine output dtype from the first capture's first band
+    sample_img = read_image(captures[0].band_cams[band_order[0]].path)
+    dtype = sample_img.dtype
+    use_occ = bool(s.occlusion_check and dem is not None)
+
+    log(
+        f"Multispectral ortho ({len(captures)} captures, bands={', '.join(band_order)}, master={master_band}): "
+        f"{cols} × {rows} at {res_out:g} ({s.resampling.lower()}"
+        f"{', occlusion' if use_occ else ''}{', color-balanced' if s.color_balance else ''}"
+        f"{', reflectance' if refl_used else ''})"
+    )
+
+    # 1. Shared capture seamline assignment on the master band
+    source = np.zeros((rows, cols), dtype=np.uint16)
+    cx = np.array([c.centre[0] for c in master_cams], dtype=np.float64)
+    cy = np.array([c.centre[1] for c in master_cams], dtype=np.float64)
+    cam_by_name = {c.name: idx for idx, c in enumerate(master_cams)}
+
+    for r0 in range(0, rows, TILE):
+        if cancelled and cancelled.is_set():
+            raise OrthoError("Cancelled")
+        r1 = min(r0 + TILE, rows)
+        ys = top - (np.arange(r0, r1) + 0.5) * res_out
+        for c0 in range(0, cols, TILE):
+            c1 = min(c0 + TILE, cols)
+            xs = left + (np.arange(c0, c1) + 0.5) * res_out
+            gx, gy = np.meshgrid(xs, ys)
+            gx_f, gy_f = gx.ravel(), gy.ravel()
+            gz_f = height(gx_f, gy_f)
+            ok_z = np.isfinite(gz_f)
+            if not ok_z.any():
+                continue
+            cand_idxs = [
+                k for k, cam in enumerate(master_cams)
+                if cam.bbox[1] >= xs[0] and cam.bbox[0] <= xs[-1] and cam.bbox[3] >= ys[-1] and cam.bbox[2] <= ys[0]
+            ]
+            if not cand_idxs:
+                continue
+            best_d2 = np.full(gx_f.shape, np.inf, dtype=np.float64)
+            best_id = np.zeros(gx_f.shape, dtype=np.uint16)
+            for k in cand_idxs:
+                cam = master_cams[k]
+                d2 = (gx_f - cx[k]) ** 2 + (gy_f - cy[k]) ** 2
+                need = ok_z & (d2 < best_d2)
+                if not need.any():
+                    continue
+                sel = np.flatnonzero(need)
+                u, v = cam.to_pixels_world(gx_f[sel], gy_f[sel], gz_f[sel], None)
+                inside = (u >= 0.0) & (u < cam.cal.width) & (v >= 0.0) & (v < cam.cal.height)
+                if not inside.any():
+                    continue
+                hit = sel[inside]
+                if use_occ and dem is not None:
+                    vis = ray_visible_over_dem(
+                        dem, s.height_offset, gx_f[hit], gy_f[hit], gz_f[hit], cam.centre,
+                        n_steps=s.occlusion_steps, tol=s.occlusion_tol,
+                    )
+                    hit = hit[vis]
+                    if hit.size == 0:
+                        continue
+                best_d2[hit] = d2[hit]
+                best_id[hit] = k + 1
+
+            for pt in s.patches:
+                k_patch = cam_by_name.get(pt.camera_name)
+                if k_patch is None:
+                    continue
+                in_p = ok_z & point_in_polygon(gx_f, gy_f, pt.polygon)
+                if not in_p.any():
+                    continue
+                sel = np.flatnonzero(in_p)
+                cam = master_cams[k_patch]
+                u, v = cam.to_pixels_world(gx_f[sel], gy_f[sel], gz_f[sel], None)
+                inside = (u >= 0.0) & (u < cam.cal.width) & (v >= 0.0) & (v < cam.cal.height)
+                if inside.any():
+                    best_id[sel[inside]] = k_patch + 1
+
+            source[r0:r1, c0:c1] = best_id.reshape(r1 - r0, c1 - c0)
+
+    # 2. Resample every spectral band independently using each band's own pose & calibration
+    ortho = np.zeros((rows, cols, n_bands), dtype=dtype)
+    band_valid = np.zeros((rows, cols, n_bands), dtype=bool)
+    all_gains: dict[str, list[float]] = {}
+
+    # Pre-group pixel coordinates per winning capture once across all bands
+    used_captures = [int(cid) - 1 for cid in np.unique(source) if cid > 0]
+    cap_pixels: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for k in used_captures:
+        rr, cc = np.nonzero(source == (k + 1))
+        px = left + (cc + 0.5) * res_out
+        py = top - (rr + 0.5) * res_out
+        pz = height(px, py)
+        cap_pixels[k] = (rr, cc, px, py, pz)
+
+    def _read_single_band(path: Path) -> np.ndarray:
+        arr = read_image(path)
+        if arr.shape[2] == 1:
+            return arr
+        return arr[:, :, :1]
+
+    for bi, band in enumerate(band_order):
+        if cancelled and cancelled.is_set():
+            raise OrthoError("Cancelled")
+        band_cams_list = [cap.band_cams[band] for cap in captures]
+        gains_b: np.ndarray | None = None
+        if s.color_balance and len(used_captures) >= 2:
+            img_cache: dict[int, np.ndarray] = {}
+
+            def _get_b(idx: int) -> np.ndarray:
+                if idx not in img_cache:
+                    img_cache[idx] = _read_single_band(band_cams_list[idx].path)
+                return img_cache[idx]
+
+            gains_b = estimate_color_gains(
+                band_cams_list, None, height, _get_b, source, left, top, res_out, 1,
+            )[:, 0]
+            all_gains[band] = [round(float(g), 5) for g in gains_b]
+
+        for k in used_captures:
+            rr, cc, px, py, pz = cap_pixels[k]
+            bcam = captures[k].band_cams[band]
+            u, v = bcam.to_pixels_world(px, py, pz, None)
+            inside = (u >= 0.0) & (u < bcam.cal.width) & (v >= 0.0) & (v < bcam.cal.height)
+            if not inside.any():
+                continue
+            img_b = _read_single_band(bcam.path)
+            vals = resample(img_b, u[inside], v[inside], s.resampling)[:, 0]
+            if gains_b is not None:
+                vals = vals * float(gains_b[k])
+            ortho[rr[inside], cc[inside], bi] = _to_dtype(vals[:, None], dtype)[:, 0]
+            band_valid[rr[inside], cc[inside], bi] = True
+
+    covered = band_valid.all(axis=2)
+    source_eff = np.where(covered, source, np.uint16(0))
+
+    # 3. Seamline mismatch on master band
+    m_cache: dict[int, np.ndarray] = {}
+
+    def _m_img(idx: int) -> np.ndarray:
+        if idx not in m_cache:
+            m_cache[idx] = _read_single_band(master_cams[idx].path)
+        return m_cache[idx]
+
+    seams = seam_mismatch(master_cams, None, height, _m_img, source_eff, left, top, res_out)
+    out = studio_dir(ori_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    slug = f"ms_{_slug(s.dem_label)}"
+    with open(out / f"seams_{slug}.csv", "w", encoding="utf-8") as f:
+        f.write("x,y,image_a,image_b,dx,dy,mismatch,ncc\n")
+        for m in seams:
+            f.write(
+                f"{m.x:.3f},{m.y:.3f},{master_cams[m.a].name},{master_cams[m.b].name},"
+                f"{m.dx:.4f},{m.dy:.4f},{m.mismatch:.4f},{m.ncc:.3f}\n"
+            )
+    sm = np.array([m.mismatch for m in seams])
+    seam_info = {
+        "points": len(seams),
+        "median": float(np.median(sm)) if len(sm) else None,
+        "rms": float(np.sqrt(np.mean(sm ** 2))) if len(sm) else None,
+        "p95": float(np.percentile(sm, 95)) if len(sm) else None,
+        "max": float(sm.max()) if len(sm) else None,
+        "search_limit": 6 * res_out,
+    }
+
+    extent = (left, left + cols * res_out, top - rows * res_out, top)
+    epsg = hcrs.to_epsg()
+    vert = next((c.to_epsg() for c in crs.sub_crs_list if c.is_vertical), None) if crs.is_compound else None
+
+    geodata.write_geotiff(out / f"ortho_{slug}.tif", ortho, extent, epsg, vert, alpha=covered)
+    step = max(1, int(np.ceil(max(rows, cols) / PREVIEW_SIZE)))
+    pv, pa = ortho[::step, ::step], covered[::step, ::step]
+    pv_ext = (left, left + pv.shape[1] * step * res_out, top - pv.shape[0] * step * res_out, top)
+    geodata.write_geotiff(out / f"ortho_{slug}_preview.tif", pv, pv_ext, epsg, vert, alpha=pa)
+    geodata.write_geotiff(out / f"source_{slug}.tif", source_eff, extent, epsg, vert)
+    geodata.write_geotiff(out / f"source_{slug}_preview.tif", source_eff[::step, ::step], pv_ext, epsg, vert)
+
+    used_ids = np.unique(source_eff[covered]) - 1
+    ortho_product = {
+        "name": f"Studio multispectral ortho on {s.dem_label}",
+        "kind": "ortho",
+        "files": {
+            "tif": f"ortho_{slug}.tif",
+            "preview": f"ortho_{slug}_preview.tif",
+            "source": f"source_{slug}.tif",
+            "source_preview": f"source_{slug}_preview.tif",
+            "seams": f"seams_{slug}.csv",
+        },
+        "info": {
+            "resolution": res_out,
+            "width": cols,
+            "height": rows,
+            "bands": band_order,
+            "master_band": master_band,
+            "multispectral": True,
+            "reflectance_calibrated": refl_used,
+            "reflectance_scale": reflmod.REFLECTANCE_U16_SCALE if refl_used else None,
+            "left": extent[0],
+            "right": extent[1],
+            "bottom": extent[2],
+            "top": extent[3],
+            "dem": str(s.dem) if s.dem else None,
+            "dem_label": s.dem_label,
+            "plane_height": None if s.dem else s.height,
+            "height_offset": s.height_offset,
+            "resampling": s.resampling,
+            "occlusion_check": use_occ,
+            "color_balance": bool(s.color_balance),
+            "color_gains_by_band": all_gains if all_gains else None,
+            "patches": [pt.to_dict() for pt in s.patches],
+            "seamlines": "shared master nearest nadir" + (" + occlusion" if use_occ else ""),
+            "images_used": int(len(used_ids)),
+            "coverage": float(covered.mean()),
+            "seam_mismatch": seam_info,
+            "sources": [master_cams[k].name for k in range(len(master_cams))],
+            "notes": notes,
+        },
+    }
+
+    # 4. Compute requested spectral indices (NDVI, NDRE, GNDVI, SAVI, custom band math)
+    new_products: list[dict] = [ortho_product]
+    if index_specs:
+        scale = float(reflmod.REFLECTANCE_U16_SCALE) if (refl_used and dtype == np.uint16) else 1.0
+        band_arrays = {
+            b: np.where(covered, ortho[:, :, bi].astype(np.float32) / scale, np.nan)
+            for bi, b in enumerate(band_order)
+        }
+        for idx_name, formula in index_specs:
+            try:
+                idx_arr = reflmod.evaluate_band_math(formula, band_arrays).astype(np.float32)
+            except KeyError as e:
+                log(f"Skipping spectral index {idx_name}: missing band {e}")
+                continue
+            idx_arr = np.where(covered & np.isfinite(idx_arr), idx_arr, np.nan).astype(np.float32)
+            idx_slug = _slug(idx_name)
+            idx_tif = f"index_{idx_slug}_{slug}.tif"
+            idx_prev = f"index_{idx_slug}_{slug}_preview.tif"
+            geodata.write_geotiff(out / idx_tif, idx_arr, extent, epsg, vert)
+            geodata.write_geotiff(out / idx_prev, idx_arr[::step, ::step], pv_ext, epsg, vert)
+            valid_idx = idx_arr[np.isfinite(idx_arr)]
+            new_products.append({
+                "name": f"{idx_name} on {s.dem_label}",
+                "kind": "index",
+                "files": {"tif": idx_tif, "preview": idx_prev},
+                "info": {
+                    "index_name": idx_name,
+                    "formula": formula,
+                    "resolution": res_out,
+                    "width": cols,
+                    "height": rows,
+                    "reflectance_calibrated": refl_used,
+                    "min": float(valid_idx.min()) if valid_idx.size else None,
+                    "max": float(valid_idx.max()) if valid_idx.size else None,
+                    "mean": float(valid_idx.mean()) if valid_idx.size else None,
+                },
+            })
+            log(f"Computed spectral index {idx_name} ({formula}) → {out / idx_tif}")
+
+    result_path = out / ms.RESULT
+    try:
+        old = json.loads(result_path.read_text(encoding="utf-8")).get("products", []) if result_path.is_file() else []
+    except ValueError:
+        old = []
+    new_names = {p["name"] for p in new_products}
+    info = {
+        "ok": True,
+        "studio": True,
+        "label": f"MMVII {ori.name}",
+        "crs_name": crs.name,
+        "total_s": round(time.time() - t0, 1),
+        "warnings": [],
+        "products": [p for p in old if p.get("name") not in new_names] + new_products,
+    }
+    result_path.write_text(json.dumps(info, indent=1), encoding="utf-8")
+    log(
+        f"Multispectral ortho ({', '.join(band_order)}): {cols} × {rows} at {res_out:g}, "
+        f"{100 * covered.mean():.0f}% covered → {out / ortho_product['files']['tif']}"
+    )
+    return read_studio(ori_dir)
 
 
 def studio_dir(align_dir: Path) -> Path:

@@ -39,7 +39,7 @@ def _modes(product: ms.Product) -> list[str]:
     if product.kind == "dem":
         return [DEM_ELEV, DEM_HILL, DEM_SLOPE, DEM_ASPECT]
     if product.kind == "index":
-        return ["NDVI"]
+        return [product.info.get("index_name") or "NDVI"]
     bands = product.info.get("bands") or []
     modes = []
     if not bands or bands == ["RGB"]:
@@ -50,6 +50,10 @@ def _modes(product: ms.Product) -> list[str]:
         modes.append("Colour infrared (NIR, R, G)")
     if {"NIR", "Red"} <= set(bands):
         modes.append("NDVI (from preview)")
+    if {"NIR", "RedEdge"} <= set(bands):
+        modes.append("NDRE (from preview)")
+    if {"NIR", "Green"} <= set(bands):
+        modes.append("GNDVI (from preview)")
     return modes + bands
 
 
@@ -281,10 +285,21 @@ class ProductsView(QWidget):
                     im = ax.imshow(dem, cmap="terrain", **kw)
                     ax.imshow(shade, cmap="gray", alpha=0.35, vmin=0, vmax=1, **kw)
                     self.figure.colorbar(im, ax=ax, label=f"Elevation ({self.units})", shrink=0.8)
-        elif p.kind == "index" or mode.startswith("NDVI"):
-            v = r.data[:, :, 0] if p.kind == "index" else geodata.ndvi(band("NIR"), band("Red"))
+        elif p.kind == "index" or mode.startswith(("NDVI", "NDRE", "GNDVI")):
+            if p.kind == "index":
+                v = r.data[:, :, 0]
+                idx_label = p.info.get("index_name") or mode
+            elif mode.startswith("NDRE"):
+                v = geodata.ndvi(band("NIR"), band("RedEdge"))
+                idx_label = "NDRE"
+            elif mode.startswith("GNDVI"):
+                v = geodata.ndvi(band("NIR"), band("Green"))
+                idx_label = "GNDVI"
+            else:
+                v = geodata.ndvi(band("NIR"), band("Red"))
+                idx_label = "NDVI"
             im = ax.imshow(v, cmap="RdYlGn", vmin=-1, vmax=1, **kw)
-            self.figure.colorbar(im, ax=ax, label="NDVI", shrink=0.8)
+            self.figure.colorbar(im, ax=ax, label=idx_label, shrink=0.8)
         elif mode == "Colour":
             n = r.data.shape[2]
             ax.imshow(geodata.composite(r, (0, 1, 2)) if n >= 3 else geodata.stretch(r.data[:, :, 0]),

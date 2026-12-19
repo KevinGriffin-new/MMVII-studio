@@ -174,6 +174,10 @@ class Chunk:
         resolution: float = 0.0,
         occlusion_check: bool = False,
         color_balance: bool = False,
+        multispectral: bool = False,
+        use_reflectance: bool = False,
+        spectral_indices: Sequence[str] = (),
+        extrinsics=None,
     ):
         if ori_dir is None:
             oris = self.orientations
@@ -188,8 +192,14 @@ class Chunk:
             resolution=resolution,
             occlusion_check=occlusion_check,
             color_balance=color_balance,
+            multispectral=multispectral,
+            use_reflectance=use_reflectance,
+            spectral_indices=tuple(spectral_indices),
         )
-        return orthomod.orthorectify_mmvii(od, self.root, self.crs, s, image_paths=[im.path for im in self.images])
+        return orthomod.orthorectify_mmvii(
+            od, self.root, self.crs, s, image_paths=[im.path for im in self.images],
+            images=self.images, extrinsics=extrinsics,
+        )
 
     def measure_profile(
         self,

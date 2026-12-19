@@ -174,8 +174,11 @@ def test_build_products_and_read_previews(tmp_path):
 
     from mmvii_studio.gui.products_view import display_modes
     modes = display_modes(res.get("Orthomosaic"))
-    assert modes[:3] == ["Natural colour (R, G, B)", "Colour infrared (NIR, R, G)", "NDVI (from preview)"]
-    assert modes[3:] == rig and display_modes(res.get("DSM"))[0] == "Elevation with hillshade"
+    assert modes[:5] == [
+        "Natural colour (R, G, B)", "Colour infrared (NIR, R, G)",
+        "NDVI (from preview)", "NDRE (from preview)", "GNDVI (from preview)",
+    ]
+    assert modes[5:] == rig and display_modes(res.get("DSM"))[0] == "Elevation with hillshade"
 
     pc = geodata.read_ply(res.get("Point cloud").path(res.out_dir, "ply"))
     assert pc.total == 100 and pc.xyz[3].tolist() == [491003.0, 5455000.0, 50.0]

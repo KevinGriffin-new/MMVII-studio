@@ -228,9 +228,14 @@ def _execute_step(root: Path, step: BatchStep, on_log: Callable[[str], None] | N
             resampling=str(p.get("resampling", orthomod.RESAMPLING[1])),
             occlusion_check=bool(p.get("occlusion_check", False)),
             color_balance=bool(p.get("color_balance", False)),
+            multispectral=bool(p.get("multispectral", False)),
+            use_reflectance=bool(p.get("use_reflectance", False)),
+            spectral_indices=tuple(str(x) for x in p.get("spectral_indices", ())),
         )
         imgs = [im.path for im in proj.images]
-        res = orthomod.orthorectify_mmvii(ori_dir, root, crs, s, image_paths=imgs, on_log=on_log)
+        res = orthomod.orthorectify_mmvii(
+            ori_dir, root, crs, s, image_paths=imgs, images=proj.images, on_log=on_log,
+        )
         return {"out_dir": str(res.out_dir), "products": [pr.name for pr in res.products]}
 
     if t == "generate_report":
