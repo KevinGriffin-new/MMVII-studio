@@ -361,10 +361,10 @@ jobs:
           mkdir -p Formula Casks
           cp dist/homebrew/mmvii-studio.rb Formula/mmvii-studio.rb
           cp dist/homebrew/mmvii-studio-cask.rb Casks/mmvii-studio.rb
-          if git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
+          git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+          if git diff --cached --quiet; then
             echo "Formula and Cask already up to date."
           else
-            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
             git commit -m "chore(release): update Homebrew Formula and Cask for ${TAG} [skip ci]"
             if ! git push origin main; then
               echo "::warning::Could not push Formula/Cask to main (branch protection may be enabled). Both are attached to GitHub Release ${TAG}."
@@ -388,8 +388,8 @@ jobs:
           cd tap-repo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet Formula/mmvii-studio.rb Casks/mmvii-studio.rb; then
-            git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+          git add Formula/mmvii-studio.rb Casks/mmvii-studio.rb
+          if ! git diff --cached --quiet; then
             git commit -m "mmvii-studio ${TAG}"
             git push origin HEAD
           fi
