@@ -230,29 +230,45 @@ def read_image(path: Path) -> np.ndarray:
 def _keys(t: np.ndarray, a: float = -0.5) -> np.ndarray:
     """Cubic convolution kernel (Keys, a = -0.5)."""
     t = np.abs(t)
-    return np.where(t <= 1, (a + 2) * t ** 3 - (a + 3) * t ** 2 + 1,
-                    np.where(t < 2, a * t ** 3 - 5 * a * t ** 2 + 8 * a * t - 4 * a, 0.0))
+    t2 = t * t
+    t3 = t2 * t
+    return np.where(t <= 1, (a + 2) * t3 - (a + 3) * t2 + 1,
+                    np.where(t < 2, a * t3 - 5 * a * t2 + 8 * a * t - 4 * a, 0.0))
 
 
 def resample(img: np.ndarray, u: np.ndarray, v: np.ndarray, method: str) -> np.ndarray:
     """N x bands float32 values at pixel coordinates (centres at k + 0.5), edges clamped."""
     rows, cols = img.shape[:2]
     if method == RESAMPLING[0]:
-        i = np.clip(np.floor(v).astype(int), 0, rows - 1)
-        j = np.clip(np.floor(u).astype(int), 0, cols - 1)
+        i = np.clip(np.floor(v).astype(np.int32), 0, rows - 1)
+        j = np.clip(np.floor(u).astype(np.int32), 0, cols - 1)
         return img[i, j].astype(np.float32)
     x, y = u - 0.5, v - 0.5
-    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
-    fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    fx = (x - x0).astype(np.float32)[:, None]
+    fy = (y - y0).astype(np.float32)[:, None]
     if method == RESAMPLING[1]:
-        taps = [(0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)]
-    else:
-        wx = [_keys(fx - k) for k in (-1, 0, 1, 2)]
-        wy = [_keys(fy - k) for k in (-1, 0, 1, 2)]
-        taps = [(dx, dy, wx[dx + 1] * wy[dy + 1]) for dy in (-1, 0, 1, 2) for dx in (-1, 0, 1, 2)]
+        x0c = np.clip(x0, 0, cols - 1)
+        x1c = np.clip(x0 + 1, 0, cols - 1)
+        y0c = np.clip(y0, 0, rows - 1)
+        y1c = np.clip(y0 + 1, 0, rows - 1)
+        omx = np.float32(1.0) - fx
+        omy = np.float32(1.0) - fy
+        out = (omx * omy) * img[y0c, x0c]
+        out += (fx * omy) * img[y0c, x1c]
+        out += (omx * fy) * img[y1c, x0c]
+        out += (fx * fy) * img[y1c, x1c]
+        return out.astype(np.float32, copy=False)
+    xs = [np.clip(x0 + k, 0, cols - 1) for k in (-1, 0, 1, 2)]
+    ys = [np.clip(y0 + k, 0, rows - 1) for k in (-1, 0, 1, 2)]
+    wx = [_keys(fx - np.float32(k)).astype(np.float32, copy=False) for k in (-1, 0, 1, 2)]
+    wy = [_keys(fy - np.float32(k)).astype(np.float32, copy=False) for k in (-1, 0, 1, 2)]
     out = np.zeros((len(u), img.shape[2]), np.float32)
-    for dx, dy, w in taps:
-        out += w * img[np.clip(y0 + dy, 0, rows - 1), np.clip(x0 + dx, 0, cols - 1)]
+    for dy in range(4):
+        yc, w_y = ys[dy], wy[dy]
+        for dx in range(4):
+            out += (wx[dx] * w_y) * img[yc, xs[dx]]
     return out
 
 
@@ -861,20 +877,31 @@ def _ncc_shift(a: np.ndarray, b: np.ndarray, search: int):
     """Integer shift (di, dj) of b against a maximising normalised cross-correlation over the
     centre of a, refined to sub-pixel by a parabola; and the correlation."""
     n = a.shape[0]
+    k = n - 2 * search
+    m = 2 * search + 1
     core = slice(search, n - search)
-    ta = a[core, core]
+    ta = np.asarray(a[core, core], dtype=np.float64)
     ta = ta - ta.mean()
-    na = np.sqrt((ta * ta).sum())
-    if na == 0:
+    na = float(np.sqrt(np.dot(ta.ravel(), ta.ravel())))
+    if na == 0.0:
         return None
-    scores = np.full((2 * search + 1, 2 * search + 1), -1.0)
-    for i in range(-search, search + 1):
-        for j in range(-search, search + 1):
-            tb = b[search + i:n - search + i, search + j:n - search + j]
-            tb = tb - tb.mean()
-            nb = np.sqrt((tb * tb).sum())
-            if nb > 0:
-                scores[i + search, j + search] = float((ta * tb).sum() / (na * nb))
+    # Global mean subtraction keeps summed-area variance numerically exact (~1e-15 vs direct loop)
+    b0 = np.asarray(b, dtype=np.float64)
+    b0 = b0 - b0.mean()
+    sb = np.zeros((n + 1, n + 1), dtype=np.float64)
+    sb[1:, 1:] = b0.cumsum(axis=0).cumsum(axis=1)
+    sb2 = np.zeros((n + 1, n + 1), dtype=np.float64)
+    sb2[1:, 1:] = (b0 * b0).cumsum(axis=0).cumsum(axis=1)
+    sum_b = sb[k:, k:] - sb[:-k, k:] - sb[k:, :-k] + sb[:-k, :-k]
+    sum_b2 = sb2[k:, k:] - sb2[:-k, k:] - sb2[k:, :-k] + sb2[:-k, :-k]
+    nb = np.sqrt(np.maximum(0.0, sum_b2 - (sum_b * sum_b) / float(k * k)))
+    # Cross-correlation sum(ta * tb) for all (m, m) shifts via 2D real FFT (O(n^2 log n))
+    fb = np.fft.rfft2(b0, s=(n, n))
+    ft = np.fft.rfft2(ta, s=(n, n))
+    cc = np.fft.irfft2(fb * np.conj(ft), s=(n, n))[:m, :m]
+    valid = nb > 1e-12
+    scores = np.full((m, m), -1.0, dtype=np.float64)
+    scores[valid] = cc[valid] / (na * nb[valid])
     i, j = np.unravel_index(np.argmax(scores), scores.shape)
 
     def refine(m1, c, p1):
@@ -884,6 +911,28 @@ def _ncc_shift(a: np.ndarray, b: np.ndarray, search: int):
     di = refine(scores[i - 1, j], scores[i, j], scores[i + 1, j]) if 0 < i < 2 * search else 0.0
     dj = refine(scores[i, j - 1], scores[i, j], scores[i, j + 1]) if 0 < j < 2 * search else 0.0
     return i - search + di, j - search + dj, float(scores[i, j])
+
+
+def _resample_gray_bilinear(gray: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Fast 2D float32 bilinear sampler for single-channel grayscale images."""
+    rows, cols = gray.shape
+    x = u - 0.5
+    y = v - 0.5
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    fx = (x - x0).astype(np.float32)
+    fy = (y - y0).astype(np.float32)
+    x0c = np.clip(x0, 0, cols - 1)
+    x1c = np.clip(x0 + 1, 0, cols - 1)
+    y0c = np.clip(y0, 0, rows - 1)
+    y1c = np.clip(y0 + 1, 0, rows - 1)
+    omx = np.float32(1.0) - fx
+    omy = np.float32(1.0) - fy
+    out = (omx * omy) * gray[y0c, x0c]
+    out += (fx * omy) * gray[y0c, x1c]
+    out += (omx * fy) * gray[y1c, x0c]
+    out += (fx * fy) * gray[y1c, x1c]
+    return out
 
 
 def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, image, source: np.ndarray,
@@ -903,6 +952,20 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
     pick = np.random.default_rng(seed).choice(len(rr), min(max_points * 3, len(rr)), replace=False)
     half = patch // 2
     off = (np.arange(patch) - half + 0.5) * res
+    ox, oy = np.meshgrid(off, -off)
+    ox_flat, oy_flat = ox.ravel(), oy.ravel()
+    # Linear bilinear interpolation commutes with channel averaging: pre-average each camera
+    # image once to float32 grayscale so per-patch resampling touches 1 channel instead of 3.
+    gray_cache: dict[int, np.ndarray] = {}
+
+    def _gray(cam_idx: int) -> np.ndarray:
+        g = gray_cache.get(cam_idx)
+        if g is None:
+            im = image(cam_idx)
+            g = im[:, :, 0].astype(np.float32, copy=False) if im.shape[2] == 1 else im.mean(axis=2, dtype=np.float32)
+            gray_cache[cam_idx] = g
+        return g
+
     out = []
     for k in pick:
         r, c = int(rr[k]), int(cc[k])
@@ -912,11 +975,11 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
         else:
             a, b = int(source[r, c]) - 1, int(source[r + 1, c]) - 1
             x0, y0 = left + (c + 0.5) * res, top - (r + 1) * res
-        gx, gy = np.meshgrid(x0 + off, y0 - off)
-        gz = height(gx.ravel(), gy.ravel())
+        px = x0 + ox_flat
+        py = y0 + oy_flat
+        gz = height(px, py)
         if not np.isfinite(gz).all():
             continue
-        px, py = gx.ravel(), gy.ravel()
         p = frames.ecef(px, py, gz) if frames is not None else None
         grey = []
         for cam in (a, b):
@@ -924,8 +987,7 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
             w, hh = cams[cam].cal.width, cams[cam].cal.height
             if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
                 break
-            vals = resample(image(cam), u, v, RESAMPLING[1])
-            grey.append(vals.mean(axis=1).reshape(patch, patch))
+            grey.append(_resample_gray_bilinear(_gray(cam), u, v).reshape(patch, patch))
         if len(grey) < 2:
             continue
         found = _ncc_shift(grey[0], grey[1], search)
