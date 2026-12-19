@@ -105,13 +105,17 @@ class CRSDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Project coordinate system")
         self.edit = CRSEdit(current, placeholder=f"empty = automatic ({auto_name})")
+        from PySide6.QtWidgets import QPushButton
+        btn_local = QPushButton("Use Local metric (m, no GPS / close-range)")
+        btn_local.clicked.connect(lambda: self.edit.edit.setText("LOCAL"))
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("Coordinate system for the map, GCPs and later MMVII outputs.\n"
-                             "Leave empty to use the UTM zone of the image GPS positions."))
+                             "Leave empty to auto-detect from image GPS, imported GCPs, or Local metric (m)."))
         lay.addWidget(self.edit)
+        lay.addWidget(btn_local)
         lay.addWidget(bb)
         self.resize(480, 0)
         self.edit.changed.connect(lambda: bb.button(QDialogButtonBox.StandardButton.Ok)
@@ -1999,14 +2003,23 @@ class MainWindow(QMainWindow):
                 map_gcps.append(MapGCP(g.name, x, y))
                 scene_gcps.append((g.name, x, y, g.z))
         self._project_gcps = list(scene_gcps)
+        self._load_metashape(band)
 
         cams = [MapCamera(im.path, im.band, *pos[im.path]) for im in gps]
+        if not cams and self.mmvii_ori is not None and self.mmvii_ori.poses:
+            by_name = {Path(im.path).name: im for im in imgs}
+            for pose in self.mmvii_ori.poses:
+                im = by_name.get(pose.image_key)
+                cams.append(MapCamera(
+                    im.path if im else pose.image,
+                    (im.band if im and im.band else "MMVII"),
+                    pose.center[0], pose.center[1],
+                ))
         shown = {im.path for im in imgs}
         tags = [g for g in ppk.read_geotags(ppk.geotags_path(p.root)) if g.image in shown]
         txy = to_map_xy([(g.lon, g.lat) for g in tags], crs) if tags else []
         self.map_view.set_data(cams, map_gcps, crs.name, f"({units})" if units else "",
                                geotags=[(x, y, g.quality) for g, (x, y) in zip(tags, txy)])
-        self._load_metashape(band)
         self._update_scene(gps, pos, crs, scene_gcps)
 
         # Populate unified Reference, Workspace, and Photos docks

@@ -7,8 +7,11 @@ from pyproj.exceptions import CRSError
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
 
+from ..project import parse_crs
+
 # Shortcuts shown as a tooltip; EPSG:6653 is the system used in the Saczuk manual.
-EXAMPLES = ("EPSG:6653  NAD83(CSRS) / UTM 10N + CGVD2013 height\n"
+EXAMPLES = ("LOCAL      Local metric Cartesian frame (m, no GPS / close-range)\n"
+            "EPSG:6653  NAD83(CSRS) / UTM 10N + CGVD2013 height\n"
             "EPSG:32610 WGS 84 / UTM 10N\n"
             "EPSG:4326  WGS 84 lat/lon\n"
             "IGNF:LAMB93, '+proj=utm +zone=31 +datum=WGS84'")
@@ -17,7 +20,7 @@ EXAMPLES = ("EPSG:6653  NAD83(CSRS) / UTM 10N + CGVD2013 height\n"
 class CRSEdit(QWidget):
     changed = Signal()
 
-    def __init__(self, value: str = "", placeholder: str = "e.g. EPSG:6653", parent=None):
+    def __init__(self, value: str = "", placeholder: str = "e.g. EPSG:6653 or LOCAL", parent=None):
         super().__init__(parent)
         self.edit = QLineEdit(value)
         self.edit.setPlaceholderText(placeholder)
@@ -36,7 +39,7 @@ class CRSEdit(QWidget):
 
     def crs(self) -> CRS | None:
         try:
-            return CRS.from_user_input(self.text()) if self.text() else None
+            return parse_crs(self.text()) if self.text() else None
         except CRSError:
             return None
 
