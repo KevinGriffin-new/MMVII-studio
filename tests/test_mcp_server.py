@@ -293,3 +293,187 @@ def test_mcp_stdio_subprocess_roundtrip():
     assert resps[0]["result"]["serverInfo"]["name"] == "mmvii-studio"
     assert resps[1]["result"]["isError"] is False
     assert resps[2]["result"]["structuredContent"]["all_budgets_passed"] is True
+
+
+def test_mcp_tier2_tools_end_to_end(tmp_path):
+    """Exercise all Tier 2 MCP tools end-to-end on a synthetic project via JSON-RPC."""
+    from mmvii_studio import dense as densemod
+    from mmvii_studio.exif import ImageInfo
+    from mmvii_studio.project import Project
+
+    srv = mcp_server.MCPServer()
+
+    # 1. Verify Tier 2 tools, resource, and prompt are registered
+    tlist = srv.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})["result"]["tools"]
+    tnames = {t["name"] for t in tlist}
+    tier2_expected = {
+        "classify_ground_points",
+        "build_dem",
+        "generate_contours",
+        "build_mesh",
+        "build_ortho",
+        "measure_elevation_profile",
+        "measure_stockpile_volume",
+        "manage_shapes",
+        "run_batch_plan",
+        "generate_pdf_report",
+    }
+    assert tier2_expected <= tnames
+
+    rread = srv.handle_message({
+        "jsonrpc": "2.0", "id": 11, "method": "resources/read",
+        "params": {"uri": "mmvii-studio://batch-tasks"},
+    })["result"]["contents"]
+    btasks = json.loads(rread[0]["text"])
+    assert "build_dem" in btasks["tasks"] and "build_ortho" in btasks["tasks"]
+
+    pget = srv.handle_message({
+        "jsonrpc": "2.0", "id": 12, "method": "prompts/get",
+        "params": {"name": "full_mapping_and_volume_pipeline", "arguments": {"project_dir": str(tmp_path)}},
+    })["result"]
+    assert "classify_ground_points" in pget["messages"][0]["content"]["text"]
+
+    # 2. Build a synthetic UTM 10N project with dense PLY (ground + building + stockpile) and 2 oriented RGB cameras
+    proj_dir = tmp_path / "tier2_site"
+    proj_dir.mkdir()
+    x0, y0, z0 = 500000.0, 5455000.0, 100.0
+    xs = np.linspace(x0, x0 + 40.0, 41)
+    ys = np.linspace(y0, y0 + 40.0, 41)
+    gx, gy = np.meshgrid(xs, ys)
+    x, y = gx.ravel(), gy.ravel()
+    z_g = z0 + 0.03 * (x - x0)
+    is_bldg = (x >= x0 + 6.0) & (x <= x0 + 14.0) & (y >= y0 + 24.0) & (y <= y0 + 34.0)
+    dist = np.hypot(x - (x0 + 28.0), y - (y0 + 16.0))
+    pile = np.maximum(0.0, 4.0 * (1.0 - dist / 6.0))
+    z = np.where(is_bldg, z_g + 8.0, z_g + pile)
+    rgb = np.full((len(x), 3), (120, 145, 110), dtype=np.uint8)
+    rgb[is_bldg] = (190, 80, 70)
+    densemod.write_ply(proj_dir / "site.ply", np.column_stack([x, y, z]), rgb=rgb)
+
+    w, h, f_px = 160, 160, 150.0
+    cal = lensmod.Calibration("Cam", width=w, height=h, f=f_px)
+    R_nadir = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    poses, imgs = [], []
+    for i, cx_w in enumerate((x0 + 15.0, x0 + 25.0), 1):
+        fname = f"IMG_{i:04d}.jpg"
+        arr = np.full((h, w, 3), (90 + 30 * i, 140, 110), dtype=np.uint8)
+        Image.fromarray(arr).save(proj_dir / fname, quality=92)
+        imgs.append(ImageInfo(path=fname, band="RGB", width=w, height=h, lon=-123.0, lat=49.25, alt=z0 + 45.0))
+        poses.append(mmvii_ori.MMVIICameraPose(fname, "Cam", (cx_w, y0 + 20.0, z0 + 45.0), R_nadir))
+    ori_dir = proj_dir / "MMVII-PhgrProj" / "Ori" / "Init"
+    mmvii_ori.write_orientation(ori_dir, mmvii_ori.MMVIIOrientation("Init", ori_dir, poses, {"Cam": cal}))
+    Project(root=proj_dir, crs="EPSG:32610", images=imgs).save()
+
+    # 3. classify_ground_points
+    gc = _call_tool(srv, "classify_ground_points", {
+        "project_dir": str(proj_dir), "ply_in": "site.ply", "provider": "native", "cell_size_m": 16.0, "grid_step_m": 1.0,
+    })
+    assert not gc["isError"], gc
+    assert gc["structuredContent"]["ground_points"] > 500
+    assert (gc["structuredContent"]["total_points"] - gc["structuredContent"]["ground_points"]) > 20
+
+    # 4. build_dem (DSM + DTM)
+    dsm = _call_tool(srv, "build_dem", {
+        "project_dir": str(proj_dir), "ply_in": "Studio-Products/site_classified.ply",
+        "label": "DSM", "resolution": 1.0, "aggregation": "max",
+    })
+    assert not dsm["isError"], dsm
+    dsm_tif = dsm["structuredContent"]["tif_path"]
+    assert Path(dsm_tif).is_file()
+
+    dtm = _call_tool(srv, "build_dem", {
+        "project_dir": str(proj_dir), "ply_in": "Studio-Products/site_classified.ply",
+        "label": "DTM", "resolution": 1.0, "classes": [2], "aggregation": "mean",
+    })
+    assert not dtm["isError"], dtm
+    assert Path(dtm["structuredContent"]["tif_path"]).is_file()
+
+    # 5. generate_contours (GeoJSON + DXF)
+    cnt = _call_tool(srv, "generate_contours", {
+        "project_dir": str(proj_dir), "dem_path": dsm_tif, "interval": 1.0, "provider": "native",
+    })
+    assert not cnt["isError"], cnt
+    assert cnt["structuredContent"]["feature_count"] > 0
+
+    # 6. build_ortho (True-Ortho with occlusion check + color balance)
+    ort = _call_tool(srv, "build_ortho", {
+        "project_dir": str(proj_dir), "orientation": "Init", "dem_path": dsm_tif,
+        "resolution": 0.5, "occlusion_check": True, "color_balance": True,
+    })
+    assert not ort["isError"], ort
+    assert len(ort["structuredContent"]["products"]) >= 1
+    ortho_tif = ort["structuredContent"]["products"][0]["files"]["tif"]
+    assert Path(ortho_tif).is_file()
+
+    # 7. build_mesh (textured with the orthomosaic)
+    msh = _call_tool(srv, "build_mesh", {
+        "project_dir": str(proj_dir), "dem_path": dsm_tif, "stride": 2, "ortho_texture": ortho_tif,
+    })
+    assert not msh["isError"], msh
+    assert msh["structuredContent"]["vertices"] > 50
+    assert Path(msh["structuredContent"]["obj_path"]).is_file()
+    assert msh["structuredContent"]["mtl_path"] is not None
+
+    # 8. manage_shapes: add polygon + polyline, list, export GeoJSON & DXF
+    add_poly = _call_tool(srv, "manage_shapes", {
+        "project_dir": str(proj_dir), "action": "add", "name": "Stockpile", "kind": "polygon",
+        "coords": [[x0 + 20.0, y0 + 8.0], [x0 + 36.0, y0 + 8.0], [x0 + 36.0, y0 + 24.0], [x0 + 20.0, y0 + 24.0]],
+    })
+    assert not add_poly["isError"] and add_poly["structuredContent"]["count"] == 1
+
+    add_line = _call_tool(srv, "manage_shapes", {
+        "project_dir": str(proj_dir), "action": "add", "name": "Transect", "kind": "polyline",
+        "coords": [[x0 + 4.0, y0 + 16.0], [x0 + 36.0, y0 + 16.0]],
+    })
+    assert not add_line["isError"] and add_line["structuredContent"]["count"] == 2
+
+    exp_gj = _call_tool(srv, "manage_shapes", {"project_dir": str(proj_dir), "action": "export_geojson"})
+    assert not exp_gj["isError"] and Path(exp_gj["structuredContent"]["exported"]).is_file()
+    exp_dxf = _call_tool(srv, "manage_shapes", {"project_dir": str(proj_dir), "action": "export_dxf"})
+    assert not exp_dxf["isError"] and Path(exp_dxf["structuredContent"]["exported"]).is_file()
+
+    # 9. measure_stockpile_volume (by saved shape_name) & measure_elevation_profile (by shape_name + include_samples)
+    vol = _call_tool(srv, "measure_stockpile_volume", {
+        "project_dir": str(proj_dir), "dem_path": dsm_tif, "shape_name": "Stockpile", "base_mode": "best_fit_plane",
+    })
+    assert not vol["isError"], vol
+    assert vol["structuredContent"]["cut_volume_m3"] > 50.0
+
+    prof = _call_tool(srv, "measure_elevation_profile", {
+        "project_dir": str(proj_dir), "dem_path": dsm_tif, "shape_name": "Transect",
+        "n_samples": 40, "include_samples": True,
+    })
+    assert not prof["isError"], prof
+    assert prof["structuredContent"]["length_2d_m"] == pytest.approx(32.0, abs=0.1)
+    assert len(prof["structuredContent"]["elevations"]) == 40
+
+    # Remove shape by name
+    rem = _call_tool(srv, "manage_shapes", {"project_dir": str(proj_dir), "action": "remove", "name": "Transect"})
+    assert not rem["isError"] and rem["structuredContent"]["removed"] is True and rem["structuredContent"]["count"] == 1
+
+    # 10. run_batch_plan (inline steps) + generate_pdf_report
+    bp = _call_tool(srv, "run_batch_plan", {
+        "project_dir": str(proj_dir),
+        "name": "MCP Mini Batch",
+        "steps": [
+            {"task": "build_contours", "params": {"dem_path": dsm_tif, "out_path": "Studio-Products/batch_cnt.dxf", "interval": 2.0, "provider": "native"}},
+            {"task": "generate_report", "params": {"out_pdf": "Studio-Products/batch_report.pdf", "title": "MCP Batch PDF"}},
+        ],
+    })
+    assert not bp["isError"], bp
+    assert bp["structuredContent"]["ok"] is True
+    assert (proj_dir / "Studio-Products" / "batch_cnt.dxf").is_file()
+    assert (proj_dir / "Studio-Products" / "batch_report.pdf").read_bytes().startswith(b"%PDF-")
+
+    pdf = _call_tool(srv, "generate_pdf_report", {
+        "project_dir": str(proj_dir), "out_pdf": "Studio-Products/direct_report.pdf", "title": "Direct MCP PDF",
+    })
+    assert not pdf["isError"], pdf
+    assert Path(pdf["structuredContent"]["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+    # Error handling: missing DEM returns isError=True cleanly
+    bad_vol = _call_tool(srv, "measure_stockpile_volume", {
+        "project_dir": str(proj_dir), "dem_path": "nope.tif", "shape_name": "Stockpile",
+    })
+    assert bad_vol["isError"] is True
+

@@ -1,0 +1,64 @@
+# MMVII Studio MCP Server (Tier 1 + Tier 2)
+
+MMVII Studio ships a zero-extra-dependency headless **Model Context Protocol (MCP)** stdio server (`JSON-RPC 2.0`, protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`) so AI coding and GIS agents (Antigravity, Claude Desktop, Claude Code, Cursor, etc.) can inspect, QC, process, measure, and report on photogrammetry projects without launching the Qt GUI.
+
+## Launch
+
+```bash
+mmvii-studio --mcp
+# or:
+mmvii-studio-mcp
+# or from a virtualenv:
+python -m mmvii_studio --mcp
+```
+
+### Example MCP Client Config
+
+```json
+{
+  "mcpServers": {
+    "mmvii-studio": {
+      "command": "mmvii-studio",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+## Available Tools (24)
+
+### Tier 1 — Diagnostics, Inspection, QC, Reflectance & MMVII Jobs
+| Tool | Purpose |
+|---|---|
+| `studio_doctor` | Detect MMVII binary/resources, RTKLIB, Metashape, PROJ, and Python health |
+| `project_inspect` | Inspect project CRS, images, captures, bands, GCPs, orientations, tie points, markers, scale bars, and rigs |
+| `analyze_image_quality` | Compute native sharpness scores (Tenengrad + Laplacian) and optionally disable blurry images |
+| `inspect_orientation` | Read an MMVII orientation folder (poses, camera bbox, Fraser lens calibration) |
+| `compare_orientations` | Compare two MMVII orientations (raw RMS and 7-param similarity residual RMS) |
+| `clean_tiepoints` | Filter Studio tie points by reprojection error, reconstruction uncertainty, image count, and projection accuracy |
+| `evaluate_scalebars` | Evaluate/add persistent scale bars and export COMP3D `.obs` files |
+| `estimate_rig_extrinsics` | Estimate multispectral rigid rig lever arms (mm) and boresight angles (deg) |
+| `calibrate_reflectance` | Run MicaSense/DJI radiometric & reflectance calibration with panel ROI and DLS |
+| `evaluate_band_math` | Safely evaluate spectral index presets (`NDVI`, `NDRE`, `GNDVI`, `SAVI`, `OSAVI`, `EVI2`) or custom formulas |
+| `start_mmvii_job` | Launch async or sync native MMVII jobs (`align_photos`, `optimize_cameras`, `generate_coded_targets`, `detect_coded_targets`, `import_scalebars`, `calibrate_rig`) |
+| `job_status` | Poll status, elapsed time, results, and log tail for background jobs |
+| `job_cancel` | Cleanly cancel a running background job |
+| `run_benchmarks` | Run timed MMVII Studio performance benchmarks (`small`, `ci`, `medium`) |
+
+### Tier 2 — Production, GIS Measurements, Batch & Reporting
+| Tool | Purpose |
+|---|---|
+| `classify_ground_points` | Classify ground (ASPRS class 2) vs non-ground points in a PLY cloud (PDAL SMRF or native NumPy) |
+| `build_dem` | Rasterize a PLY point cloud into a GeoTIFF DSM or bare-earth DTM (`classes=[2]`) |
+| `generate_contours` | Extract elevation contours from a DEM GeoTIFF into GeoJSON or DXF |
+| `build_mesh` | Build a 2.5D Wavefront OBJ (+ optional draped orthomosaic MTL/PNG texture) mesh from a DEM |
+| `build_ortho` | Build RGB/single-band True-Ortho (`occlusion_check`, `color_balance`) or multi-band multispectral rig orthomosaic (`multispectral`, `use_reflectance`, `spectral_indices`) |
+| `measure_elevation_profile` | Sample 2D/3D length, min/max elevation, and gain/loss along inline coordinates or a saved polyline shape |
+| `measure_stockpile_volume` | Compute cut/fill/net volume and 2D/3D area inside an inline polygon or saved polygon shape |
+| `manage_shapes` | List, add, remove, or export (`export_geojson`, `export_dxf`) persistent project shapes |
+| `run_batch_plan` | Run a multi-step `BatchPlan` from a saved JSON file or inline step list |
+| `generate_pdf_report` | Generate a multi-page Metashape-style PDF Processing Report |
+
+## Resources & Prompts
+- **Resources:** `mmvii-studio://doctor`, `mmvii-studio://spectral-indices`, `mmvii-studio://rig-presets`, `mmvii-studio://benchmarks/presets`, `mmvii-studio://batch-tasks`
+- **Prompts:** `photogrammetry_qc_audit`, `multispectral_reflectance_pipeline`, `full_mapping_and_volume_pipeline`
