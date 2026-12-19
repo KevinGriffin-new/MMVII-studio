@@ -224,11 +224,12 @@ jobs:
         run: |
           brew install python@3.12
           brew tap-new --no-git local/mmvii
+          brew trust local/mmvii || true
           TAP_REPO="$(brew --repository local/mmvii)"
           cp smoke/Formula/mmvii-studio.rb "$TAP_REPO/Formula/mmvii-studio.rb"
           mkdir -p "$TAP_REPO/Casks"
           cp smoke/Casks/mmvii-studio.rb "$TAP_REPO/Casks/mmvii-studio.rb"
-          brew install local/mmvii/mmvii-studio
+          brew install --formula local/mmvii/mmvii-studio
           mmvii-studio --version
           mmvii-studio --doctor
           brew test local/mmvii/mmvii-studio
