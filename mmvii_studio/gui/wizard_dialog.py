@@ -136,7 +136,10 @@ class ImportWorkflowWizardDialog(QDialog):
         tag = "User override" if overridden else f"Auto-detected (confidence: {rec.confidence})"
         self.badge_lbl.setText(f"<b>{rec.title}</b> — {tag}")
         self.crs_lbl.setText(rec.recommended_crs)
-        self.summary_lbl.setText(rec.summary)
+        description = rec.summary
+        if rec.scale_guidance:
+            description += f"\nScale — {rec.scale_guidance}"
+        self.summary_lbl.setText(description)
 
         sig_lines = [f"• {s}" for s in rec.signals]
         if rec.notes:

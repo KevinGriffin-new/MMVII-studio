@@ -58,9 +58,13 @@ WORKFLOW_CATALOG: dict[str, tuple[str, str]] = {
         "Spherical 360° Panoramas",
         "Equirectangular 2:1 panoramas (or single-station 360° shoot) for interior or panoramic modeling.",
     ),
+    "local_object": (
+        "Walk-around object or scene (local frame)",
+        "Move around a stationary subject, such as a park bench. A local frame needs no GPS or geoid model.",
+    ),
     "turntable_masks": (
         "Close-Range Turntable (with Background Masks)",
-        "No-GPS turntable shoot with a blank background photo: auto-generate Studio-Masks, align with masked tie points, build 3D model.",
+        "Fixed camera, rotating subject. Use a blank background shot to mask stationary features before alignment.",
     ),
     "building_facade": (
         "Building Facade / Planar Orthomosaic",
@@ -91,6 +95,8 @@ class FolderScanSummary:
     image_count: int = 0
     sampled_images: int = 0
     gps_count: int = 0
+    relative_altitude_count: int = 0
+    has_control_files: bool = False
     bands: list[str] = field(default_factory=list)
     cameras: list[str] = field(default_factory=list)
     raw_count: int = 0
@@ -126,6 +132,7 @@ class WorkflowRecommendation:
     suggested_batch_plan: dict[str, Any]
     scan: FolderScanSummary
     notes: list[str] = field(default_factory=list)
+    scale_guidance: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -167,7 +174,9 @@ def scan_folder_metadata(folder: Path, *, max_scan: int = 120) -> FolderScanSumm
     summary.has_mmvii_ori = bool(mmvii_ori.list_orientations(root))
     summary.has_reflectance_dir = (root / "Studio-Reflectance").is_dir()
 
+    summary.has_control_files = (root / "Studio-ScaleBars" / "scalebars.json").is_file()
     for gs in proj.gcp_sets():
+        summary.has_control_files = True
         if gs.crs and not is_local_crs(gs.crs):
             summary.gcp_crs = gs.crs
             break
@@ -235,6 +244,8 @@ def scan_folder_metadata(folder: Path, *, max_scan: int = 120) -> FolderScanSumm
             summary.gps_count += 1
             lons.append(im.lon)
             lats.append(im.lat)
+        if im.rel_alt is not None:
+            summary.relative_altitude_count += 1
         if im.band:
             bands_set.add(im.band)
         cam_lbl = f"{im.make} {im.model}".strip()
@@ -270,6 +281,8 @@ def _recommended_crs_for(workflow_id: str, scan: FolderScanSummary) -> str:
         return scan.existing_crs
     if scan.gcp_crs:
         return scan.gcp_crs
+    if workflow_id in ("local_object", "turntable_masks", "close_range_metrology"):
+        return LOCAL_CRS_TOKEN
     if scan.median_lon is not None and scan.median_lat is not None:
         utm = utm_for(scan.median_lon, scan.median_lat)
         return f"EPSG:{utm.to_epsg()}" if utm.to_epsg() else utm.name
@@ -374,13 +387,32 @@ def build_recommendation_for_workflow(
             batchmod.BatchStep("generate_report", {"title": f"{Path(scan.folder).name} — Aerial Survey Report"}),
         ]
 
-    elif workflow_id == "turntable_masks":
-        bg_hint = scan.background_candidates[0] if scan.background_candidates else "(select blank background photo)"
+    elif workflow_id == "local_object":
         steps = [
-            WizardStep("Set Local metric (m) CRS", "File ▸ Coordinate system…",
-                       "Use LOCAL EngineeringCRS (no GPS required)."),
+            WizardStep("Confirm the working frame", "File ▸ Coordinate system…",
+                       f"Use {rec_crs}. For a local survey, choose a stable origin, X direction and reference plane."),
+            WizardStep("Align overlapping views", "Workflow ▸ Align Photos (Native MMVII)…",
+                       "Keep the stationary scene visible. If the object rotated instead, select Turntable."),
+            WizardStep("Optional metric scale", "Tools ▸ Markers ▸ Scale Bars…",
+                       "Pin two endpoints of a measured distance in several views. Apply scale and check a second distance."),
+            WizardStep("Build the model", "Workflow ▸ Build Point Cloud / Build Model…",
+                       "Use multi-view stereo for surfaces including the sides and underside."),
+        ]
+        batch_steps = [
+            batchmod.BatchStep("analyze_quality", {"threshold": 0.5, "disable_below": False}),
+            batchmod.BatchStep("generate_report", {"title": f"{Path(scan.folder).name} — Object Report"}),
+        ]
+
+    elif workflow_id == "turntable_masks":
+        bg_hint = scan.background_candidates[0] if scan.background_candidates else None
+        if not bg_hint:
+            notes.append("No blank frame detected. Supply a matching empty view or prepare masks separately.")
+        steps = [
+            WizardStep("Confirm the working frame", "File ▸ Coordinate system…",
+                       f"Use {rec_crs}. For a local frame, consider the rotation centre as origin and spindle as Z."),
             WizardStep("Generate background masks", "File ▸ Import ▸ Generate Masks from background…",
-                       f"Use shadow-tolerant background diff against {bg_hint} -> Studio-Masks/."),
+                       f"Compare against {bg_hint} to generate Studio-Masks/." if bg_hint else
+                       "Supply a matching empty view or prepare masks separately."),
             WizardStep("Align photos with masked tie points", "Workflow ▸ Align Photos (Native MMVII)…",
                        "Filter background tie points with Studio-Masks before bundle adjustment."),
             WizardStep("Scale with scale bars or known dimension", "Tools ▸ Markers ▸ Scale Bars…",
@@ -417,7 +449,7 @@ def build_recommendation_for_workflow(
 
     elif workflow_id == "close_range_metrology":
         steps = [
-            WizardStep("Set Local metric (m) CRS", "File ▸ Coordinate system…",
+            WizardStep("Confirm the working frame", "File ▸ Coordinate system…",
                        f"Recommended CRS: {rec_crs} (no GPS needed)."),
             WizardStep("Detect coded targets / pin markers", "Tools ▸ Markers ▸ Detect Markers…",
                        "Extract MMVII circular/AprilTag targets or pin points in Photo Viewer."),
@@ -483,6 +515,15 @@ def build_recommendation_for_workflow(
         ]
         notes.append("RGB-D depth fusion is tracked in Phase 10; RGB frames can still be processed with standard Close-Range SfM.")
 
+    scale_guidance = ""
+    if workflow_id in ("local_object", "turntable_masks", "close_range_metrology"):
+        scale_guidance = (
+            "Control files found. Verify the applied scale against an independent distance."
+            if scan.has_control_files else
+            "Assume arbitrary units until a known distance or surveyed control establishes scale."
+        )
+        if scan.gps_count and is_local_crs(rec_crs):
+            notes.append("Camera GPS tags were retained. They do not establish object scale or a vertical datum.")
     plan = batchmod.BatchPlan(steps=batch_steps, stop_on_error=True)
     return WorkflowRecommendation(
         workflow_id=workflow_id,
@@ -495,6 +536,7 @@ def build_recommendation_for_workflow(
         suggested_batch_plan=plan.to_dict(),
         scan=scan,
         notes=notes,
+        scale_guidance=scale_guidance,
     )
 
 
@@ -512,7 +554,7 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
     if scan.gps_count:
         signals.append(f"GPS EXIF/XMP present on {scan.gps_count}/{max(1, scan.sampled_images)} sampled image(s)")
     elif scan.image_count:
-        signals.append("No GPS EXIF/XMP metadata detected (no-GPS / local metric shoot)")
+        signals.append("No GPS EXIF/XMP metadata detected in sampled images")
 
     ms_bands = [b for b in scan.bands if b.upper() != "RGB"]
     if ms_bands:
@@ -545,6 +587,14 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
     is_equirect = scan.sampled_images > 0 and (scan.equirectangular_count / scan.sampled_images) >= 0.5
     is_ipad_depth = any("ipad" in c.lower() for c in scan.cameras) and bool(scan.depth_files)
 
+    turntable_hint = bool(re.search(r"turn[ _-]?table|record[ _-]?player", folder_name, re.I))
+    if scan.relative_altitude_count:
+        signals.append(f"Relative flight altitude on {scan.relative_altitude_count} sampled image(s)")
+    if scan.has_control_files:
+        signals.append("Scale bar or ground control files present")
+    if turntable_hint:
+        signals.append("Folder name suggests a turntable capture")
+
     if scan.e57_files:
         wf, conf = "terrestrial_lidar", "high"
     elif scan.las_files and scan.image_count == 0:
@@ -557,18 +607,27 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
         wf, conf = "rgbd_depth", "high" if scan.depth_files else "medium"
     elif has_gps and (scan.mrk_files or scan.rinex_files):
         wf, conf = "aerial_ppk", "high"
-    elif has_gps:
+    elif has_gps and scan.relative_altitude_count:
         wf, conf = "aerial_mapping", "high"
-    elif scan.background_candidates:
-        wf, conf = "turntable_masks", "high"
-    elif _FACADE_HINT_RE.search(folder_name) or (
-        scan.sampled_images >= 12 and (scan.portrait_count / max(1, scan.sampled_images)) >= 0.6
+    elif scan.background_candidates or (turntable_hint and scan.image_count):
+        wf = "turntable_masks"
+        conf = "high" if turntable_hint and scan.background_candidates else "medium"
+    elif has_gps and (
+        any(Path(f).stem.lower() in {"cameras", "camera_reference"} for f in scan.csv_files)
+        or any(re.search(r"mavic|phantom|matrice|inspire|zenmuse|anafi", cam, re.I) for cam in scan.cameras)
     ):
+        wf, conf = "aerial_mapping", "medium"
+    elif scan.has_control_files and scan.image_count:
+        wf, conf = "close_range_metrology", "medium"
+    elif _FACADE_HINT_RE.search(folder_name):
         wf, conf = "building_facade", "medium"
     elif scan.las_files:
         wf, conf = "aerial_lidar", "medium"
+    elif scan.image_count:
+        wf, conf = "local_object", "low"
+        signals.append("Capture geometry uncertain. Confirm walk-around, turntable or aerial mapping.")
     else:
-        wf, conf = "close_range_metrology", "medium" if scan.image_count else "low"
+        wf, conf = "close_range_metrology", "low"
 
     return build_recommendation_for_workflow(wf, scan, confidence=conf, signals=signals)
 
@@ -605,6 +664,8 @@ def format_recommendation_text(rec: WorkflowRecommendation) -> str:
         "",
         "Observed signals:",
     ]
+    if rec.scale_guidance:
+        lines.insert(4, f"  Scale             : {rec.scale_guidance}")
     for s in rec.signals:
         lines.append(f"  - {s}")
     lines.append("")
