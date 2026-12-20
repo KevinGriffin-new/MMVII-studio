@@ -241,21 +241,47 @@ def build_mesh_from_dem(
             encoding="utf-8",
         )
 
-    # Write Wavefront .obj (1-based indices)
-    with open(out_obj, "w", encoding="utf-8") as fp:
+    # Write Wavefront .obj (1-based indices) via chunked C-level string formatting
+    chunk_sz = 65536
+    with open(out_obj, "w", encoding="utf-8", buffering=1024 * 1024) as fp:
         fp.write(f"# MMVII Studio 2.5D heightfield mesh from {dem_path.name} (stride={step})\n")
         if mtl_name:
             fp.write(f"mtllib {mtl_name}\nusemtl ortho_mat\n")
-        for x, y, zv in verts:
-            fp.write(f"v {x:.4f} {y:.4f} {zv:.4f}\n")
+        for s in range(0, len(verts), chunk_sz):
+            sub = verts[s : s + chunk_sz]
+            fp.writelines(map(
+                "v {:.4f} {:.4f} {:.4f}\n".format,
+                sub[:, 0].tolist(),
+                sub[:, 1].tolist(),
+                sub[:, 2].tolist(),
+            ))
         if uvs is not None:
-            for u_val, v_val in uvs:
-                fp.write(f"vt {u_val:.6f} {v_val:.6f}\n")
-            for i0, i1, i2 in faces + 1:
-                fp.write(f"f {i0}/{i0} {i1}/{i1} {i2}/{i2}\n")
+            for s in range(0, len(uvs), chunk_sz):
+                sub_u = uvs[s : s + chunk_sz]
+                fp.writelines(map(
+                    "vt {:.6f} {:.6f}\n".format,
+                    sub_u[:, 0].tolist(),
+                    sub_u[:, 1].tolist(),
+                ))
+            f1 = faces + 1
+            for s in range(0, len(f1), chunk_sz):
+                sub_f = f1[s : s + chunk_sz]
+                fp.writelines(map(
+                    "f {0}/{0} {1}/{1} {2}/{2}\n".format,
+                    sub_f[:, 0].tolist(),
+                    sub_f[:, 1].tolist(),
+                    sub_f[:, 2].tolist(),
+                ))
         else:
-            for i0, i1, i2 in faces + 1:
-                fp.write(f"f {i0} {i1} {i2}\n")
+            f1 = faces + 1
+            for s in range(0, len(f1), chunk_sz):
+                sub_f = f1[s : s + chunk_sz]
+                fp.writelines(map(
+                    "f {} {} {}\n".format,
+                    sub_f[:, 0].tolist(),
+                    sub_f[:, 1].tolist(),
+                    sub_f[:, 2].tolist(),
+                ))
 
     md = MeshData(verts, faces, uvs, tex_png)
     area = md.surface_area()

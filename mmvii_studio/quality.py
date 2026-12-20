@@ -46,27 +46,39 @@ def _load_gray_float(path: Path, max_side: int = _WORKING_MAX_SIDE) -> tuple[np.
         if scale < 1.0:
             tw = max(8, int(round(w * scale)))
             th = max(8, int(round(h * scale)))
-            work = img.resize((tw, th), Image.Resampling.BILINEAR)
+            # Use libjpeg DCT-domain grayscale downscale when available (3-4x faster JPEG decode)
+            if img.format == "JPEG" and img.mode in ("RGB", "L", "YCbCr"):
+                img.draft("L", (tw, th))
+            work = img.resize((tw, th), Image.Resampling.BILINEAR) if img.size != (tw, th) else img.copy()
         else:
+            if img.format == "JPEG" and img.mode in ("RGB", "YCbCr"):
+                img.draft("L", (w, h))
             work = img.copy()
 
     arr = np.asarray(work)
     if arr.ndim == 3:
         arr = arr[..., :3].astype(np.float32)
-        gray = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
-        denom = 255.0 if np.asarray(work).dtype == np.uint8 else max(float(gray.max()), 1.0)
-        return np.clip(gray / denom, 0.0, 1.0), w, h
+        gray = (
+            np.float32(0.299) * arr[..., 0]
+            + np.float32(0.587) * arr[..., 1]
+            + np.float32(0.114) * arr[..., 2]
+        )
+        denom = np.float32(255.0) if np.asarray(work).dtype == np.uint8 else np.float32(max(float(gray.max()), 1.0))
+        gray /= denom
+        np.clip(gray, np.float32(0.0), np.float32(1.0), out=gray)
+        return gray, w, h
 
     gray = arr.astype(np.float32)
     if arr.dtype == np.uint8:
-        gray /= 255.0
+        gray *= np.float32(1.0 / 255.0)
     elif arr.dtype == np.uint16 or work.mode.startswith("I;16"):
         peak = float(np.percentile(gray, 99.5)) if gray.size else 1.0
-        denom = 65535.0 if peak > 4096.0 else max(peak, 1.0)
-        gray = np.clip(gray / denom, 0.0, 1.0)
+        denom = np.float32(65535.0 if peak > 4096.0 else max(peak, 1.0))
+        gray /= denom
+        np.clip(gray, np.float32(0.0), np.float32(1.0), out=gray)
     else:
         lo, hi = float(gray.min()), float(gray.max())
-        gray = (gray - lo) / (hi - lo) if hi > lo else np.zeros_like(gray)
+        gray = (gray - np.float32(lo)) / np.float32(hi - lo) if hi > lo else np.zeros_like(gray)
     return gray, w, h
 
 
@@ -74,15 +86,20 @@ def _sobel_mag(g: np.ndarray) -> np.ndarray:
     """Sobel gradient magnitude normalized by 4 so a unit step edge has magnitude ~1."""
     if g.shape[0] < 3 or g.shape[1] < 3:
         return np.zeros_like(g)
+    two = np.float32(2.0)
+    qtr = np.float32(0.25)
     gx = (
-        -g[:-2, :-2] + g[:-2, 2:]
-        - 2.0 * g[1:-1, :-2] + 2.0 * g[1:-1, 2:]
-        - g[2:, :-2] + g[2:, 2:]
-    ) * 0.25
+        (g[:-2, 2:] - g[:-2, :-2])
+        + two * (g[1:-1, 2:] - g[1:-1, :-2])
+        + (g[2:, 2:] - g[2:, :-2])
+    )
+    gx *= qtr
     gy = (
-        -g[:-2, :-2] - 2.0 * g[:-2, 1:-1] - g[:-2, 2:]
-        + g[2:, :-2] + 2.0 * g[2:, 1:-1] + g[2:, 2:]
-    ) * 0.25
+        (g[2:, :-2] - g[:-2, :-2])
+        + two * (g[2:, 1:-1] - g[:-2, 1:-1])
+        + (g[2:, 2:] - g[:-2, 2:])
+    )
+    gy *= qtr
     return np.hypot(gx, gy)
 
 
@@ -91,18 +108,18 @@ def _laplacian(g: np.ndarray) -> np.ndarray:
         return np.zeros_like(g)
     return (
         g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
-        - 4.0 * g[1:-1, 1:-1]
+        - np.float32(4.0) * g[1:-1, 1:-1]
     )
 
 
 def _box_blur_3x3(g: np.ndarray) -> np.ndarray:
     if g.shape[0] < 3 or g.shape[1] < 3:
         return g
-    return (
-        g[:-2, :-2] + g[:-2, 1:-1] + g[:-2, 2:]
-        + g[1:-1, :-2] + g[1:-1, 1:-1] + g[1:-1, 2:]
-        + g[2:, :-2] + g[2:, 1:-1] + g[2:, 2:]
-    ) / 9.0
+    # Separable 1x3 then 3x1 box sum: 4 additions instead of 8
+    h = g[:, :-2] + g[:, 1:-1] + g[:, 2:]
+    out = h[:-2, :] + h[1:-1, :] + h[2:, :]
+    out *= np.float32(1.0 / 9.0)
+    return out
 
 
 def estimate_image_quality(path: Path, rel_path: str = "") -> ImageQuality:

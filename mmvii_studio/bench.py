@@ -35,6 +35,9 @@ from PIL import Image
 from . import dense as densemod
 from . import geodata
 from . import lens as lensmod
+from . import lidar as lidarmod
+from . import masks as masksmod
+from . import mesh as meshmod
 from . import mmvii_ori
 from . import ortho as orthomod
 from . import quality as qualmod
@@ -69,6 +72,11 @@ class Preset:
     ms_captures: int
     ms_img_size: tuple[int, int]
     ms_ortho_grid: int
+    mask_images: int
+    mask_size: tuple[int, int]
+    mesh_dem_size: int
+    lidar_icp_pts: int
+    lidar_voxel_pts: int
     # Generous wall-clock CI budgets (seconds). Tuned to catch algorithmic regressions
     # (e.g. accidental O(N^2) or unvectorized loops) without flaking on shared runners.
     budgets_s: dict[str, float]
@@ -98,6 +106,11 @@ PRESETS: dict[str, Preset] = {
         ms_captures=4,
         ms_img_size=(160, 160),
         ms_ortho_grid=160,
+        mask_images=4,
+        mask_size=(480, 360),
+        mesh_dem_size=128,
+        lidar_icp_pts=800,
+        lidar_voxel_pts=40_000,
         budgets_s={
             "quality": 5.0,
             "track_build": 2.0,
@@ -110,6 +123,9 @@ PRESETS: dict[str, Preset] = {
             "dem_contours": 3.0,
             "stockpile_vol": 2.0,
             "ms_ortho": 5.0,
+            "masks": 3.0,
+            "mesh_obj": 3.0,
+            "lidar_icp": 3.0,
         },
     ),
     "ci": Preset(
@@ -135,6 +151,11 @@ PRESETS: dict[str, Preset] = {
         ms_captures=4,
         ms_img_size=(240, 240),
         ms_ortho_grid=300,
+        mask_images=8,
+        mask_size=(1024, 768),
+        mesh_dem_size=256,
+        lidar_icp_pts=2_000,
+        lidar_voxel_pts=150_000,
         budgets_s={
             "quality": 8.0,
             "track_build": 4.0,
@@ -147,6 +168,9 @@ PRESETS: dict[str, Preset] = {
             "dem_contours": 6.0,
             "stockpile_vol": 4.0,
             "ms_ortho": 8.0,
+            "masks": 5.0,
+            "mesh_obj": 5.0,
+            "lidar_icp": 4.0,
         },
     ),
     "medium": Preset(
@@ -172,6 +196,11 @@ PRESETS: dict[str, Preset] = {
         ms_captures=9,
         ms_img_size=(400, 400),
         ms_ortho_grid=600,
+        mask_images=15,
+        mask_size=(1600, 1200),
+        mesh_dem_size=512,
+        lidar_icp_pts=4_000,
+        lidar_voxel_pts=500_000,
         budgets_s={
             "quality": 25.0,
             "track_build": 15.0,
@@ -184,6 +213,9 @@ PRESETS: dict[str, Preset] = {
             "dem_contours": 15.0,
             "stockpile_vol": 10.0,
             "ms_ortho": 25.0,
+            "masks": 15.0,
+            "mesh_obj": 12.0,
+            "lidar_icp": 10.0,
         },
     ),
     "large": Preset(
@@ -209,6 +241,11 @@ PRESETS: dict[str, Preset] = {
         ms_captures=16,
         ms_img_size=(640, 480),
         ms_ortho_grid=1000,
+        mask_images=40,
+        mask_size=(2048, 1536),
+        mesh_dem_size=1024,
+        lidar_icp_pts=8_000,
+        lidar_voxel_pts=1_500_000,
         budgets_s={
             "quality": 90.0,
             "track_build": 60.0,
@@ -221,6 +258,9 @@ PRESETS: dict[str, Preset] = {
             "dem_contours": 45.0,
             "stockpile_vol": 30.0,
             "ms_ortho": 75.0,
+            "masks": 45.0,
+            "mesh_obj": 40.0,
+            "lidar_icp": 25.0,
         },
     ),
 }
@@ -237,6 +277,9 @@ ALL_CASES: tuple[str, ...] = (
     "dem_contours",
     "stockpile_vol",
     "ms_ortho",
+    "masks",
+    "mesh_obj",
+    "lidar_icp",
 )
 
 
@@ -771,6 +814,96 @@ def _bench_ms_ortho(preset: Preset, work: Path) -> BenchResult:
     )
 
 
+def _bench_masks(preset: Preset, work: Path) -> BenchResult:
+    rng = np.random.default_rng(701)
+    w, h = preset.mask_size
+    n = preset.mask_images
+    mdir = work / "masks_bench"
+    mdir.mkdir(parents=True, exist_ok=True)
+    bg = rng.integers(85, 115, (h, w, 3), dtype=np.uint8)
+    bg_p = mdir / "bg.jpg"
+    Image.fromarray(bg, "RGB").save(bg_p, quality=90)
+    fg = bg.copy()
+    fg[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4] = [200, 65, 45]
+    rel_paths: list[str] = []
+    for i in range(n):
+        fn = f"turn_{i:03d}.jpg"
+        Image.fromarray(fg, "RGB").save(mdir / fn, quality=90)
+        rel_paths.append(fn)
+    cfg = masksmod.BackgroundMaskConfig()
+
+    def run() -> str:
+        stats = masksmod.generate_masks_from_background_batch(mdir, rel_paths, bg_p, cfg)
+        mean_pct = sum(s.valid_pct for s in stats) / max(1, len(stats))
+        return f"{len(stats)} masks, mean_fg={mean_pct:.1f}%"
+
+    return _measure(
+        "masks",
+        f"{n} imgs ({w}x{h}) shadow-tolerant morph masks",
+        float(n),
+        "img",
+        preset.budgets_s.get("masks"),
+        run,
+    )
+
+
+def _bench_mesh_obj(preset: Preset, work: Path) -> BenchResult:
+    rng = np.random.default_rng(702)
+    n = preset.mesh_dem_size
+    xs = np.linspace(0.0, 6.0, n, dtype=np.float32)
+    dem = (10.0 + 3.0 * np.sin(xs)[:, None] * np.cos(xs)[None, :]).astype(np.float32)
+    mdir = work / "mesh_bench"
+    mdir.mkdir(parents=True, exist_ok=True)
+    dem_tif = mdir / "dem.tif"
+    geodata.write_geotiff(dem_tif, dem, (0.0, float(n) * 0.5, 0.0, float(n) * 0.5))
+    ortho_png = mdir / "ortho.png"
+    Image.fromarray(rng.integers(40, 220, (n, n, 3), dtype=np.uint8), "RGB").save(ortho_png)
+    out_obj = mdir / "model.obj"
+
+    def run() -> str:
+        info = meshmod.build_mesh_from_dem(dem_tif, out_obj, stride=1, ortho_texture=ortho_png)
+        return f"{info['faces']:,} tris"
+
+    ktri = (2 * (n - 1) * (n - 1)) / 1000.0
+    return _measure(
+        "mesh_obj",
+        f"{n}x{n} DEM -> ~{int(round(ktri))}k tris OBJ+MTL",
+        ktri,
+        "ktri",
+        preset.budgets_s.get("mesh_obj"),
+        run,
+    )
+
+
+def _bench_lidar_icp(preset: Preset, _work: Path) -> BenchResult:
+    import math
+
+    rng = np.random.default_rng(703)
+    half = max(64, preset.lidar_icp_pts // 2)
+    wall_a = np.column_stack([rng.uniform(0, 10, half), np.zeros(half), rng.uniform(0, 6, half)])
+    wall_b = np.column_stack([np.zeros(half), rng.uniform(0, 8, half), rng.uniform(0, 6, half)])
+    tgt = np.vstack([wall_a, wall_b])
+    az = math.radians(10.0)
+    Rz = np.array([[math.cos(az), -math.sin(az), 0.0], [math.sin(az), math.cos(az), 0.0], [0.0, 0.0, 1.0]])
+    src = (tgt - np.array([0.4, -0.3, 0.2])) @ Rz
+    vox_cloud = lidarmod.TLSCloud(xyz=rng.uniform(-20.0, 20.0, (preset.lidar_voxel_pts, 3)))
+
+    def run() -> str:
+        ds = lidarmod.voxel_downsample(vox_cloud, 0.2)
+        res = lidarmod.align_tls_to_reference(src, tgt, allow_scale=False, max_iterations=40)
+        return f"vox={ds.count:,}, rms={res.rms_after:.5f}"
+
+    kpts = (preset.lidar_voxel_pts + len(src)) / 1000.0
+    return _measure(
+        "lidar_icp",
+        f"{preset.lidar_voxel_pts // 1000}k voxel + {len(src):,} pt ICP",
+        kpts,
+        "kpt",
+        preset.budgets_s.get("lidar_icp"),
+        run,
+    )
+
+
 _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "quality": _bench_quality,
     "track_build": _bench_track_build,
@@ -783,6 +916,9 @@ _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "dem_contours": _bench_dem_contours,
     "stockpile_vol": _bench_stockpile_vol,
     "ms_ortho": _bench_ms_ortho,
+    "masks": _bench_masks,
+    "mesh_obj": _bench_mesh_obj,
+    "lidar_icp": _bench_lidar_icp,
 }
 
 

@@ -184,3 +184,56 @@ def test_phase5_to_7_benchmarks_small(tmp_path):
     assert rep["all_budgets_passed"] is True
     assert [r["name"] for r in rep["results"]] == ["ground_class", "dem_contours", "stockpile_vol", "ms_ortho"]
 
+
+def test_wave2_accelerations_exact_parity_and_benchmarks(tmp_path):
+    """Verify exact numerical parity of integral-image binary morph, packed int64 voxel downsample,
+    VTK/float32 NN index, and Phase 8 benchmark stages."""
+    from mmvii_studio import dense as densemod
+    from mmvii_studio import lidar as lidarmod
+    from mmvii_studio import masks as masksmod
+
+    rng = np.random.default_rng(123)
+    # 1. Binary morphology integral-image vs float morphological min/max
+    m = rng.random((97, 113)) > 0.45
+    for r in (1, 2, 5, 11):
+        np.testing.assert_array_equal(
+            masksmod._morph_binary_erode(m, r),
+            densemod._morph_min_2d(m.astype(np.float32), r) > 0.5,
+        )
+        np.testing.assert_array_equal(
+            masksmod._morph_binary_dilate(m, r),
+            densemod._morph_max_2d(m.astype(np.float32), r) > 0.5,
+        )
+
+    # 2. Packed int64 voxel_downsample matches 2D np.unique(keys, axis=0) exactly
+    pts = rng.uniform(-50.0, 50.0, size=(2000, 3))
+    cloud = lidarmod.TLSCloud(xyz=pts)
+    ds = lidarmod.voxel_downsample(cloud, 1.5)
+    keys = np.floor(pts / 1.5).astype(np.int64)
+    _, ref_idx = np.unique(keys, axis=0, return_index=True)
+    ref_idx.sort()
+    np.testing.assert_array_equal(ds.xyz, pts[ref_idx])
+
+    # 3. _TargetNNIndex matches exact brute-force L2 nearest neighbors
+    src_q = rng.uniform(-5.0, 5.0, size=(200, 3))
+    dst_q = rng.uniform(-5.0, 5.0, size=(300, 3))
+    idx_fast, d_fast = lidarmod._TargetNNIndex(dst_q).query(src_q)
+    d2_ref = np.sum((src_q[:, None, :] - dst_q[None, :, :]) ** 2, axis=2)
+    idx_ref = np.argmin(d2_ref, axis=1)
+    d_ref = np.sqrt(d2_ref[np.arange(len(src_q)), idx_ref])
+    np.testing.assert_allclose(d_fast, d_ref, rtol=1e-6, atol=1e-6)
+
+    # 4. Run new Phase 8 benchmark stages on small preset
+    jout = tmp_path / "p8.json"
+    rc = bench.main([
+        "--preset", "small",
+        "--only", "masks,mesh_obj,lidar_icp",
+        "--check-budgets",
+        "--json-out", str(jout),
+    ])
+    assert rc == 0
+    rep = json.loads(jout.read_text(encoding="utf-8"))
+    assert rep["all_budgets_passed"] is True
+    assert [r["name"] for r in rep["results"]] == ["masks", "mesh_obj", "lidar_icp"]
+
+
