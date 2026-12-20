@@ -2496,16 +2496,20 @@ class MainWindow(QMainWindow):
                     allow_scale=dlg.cb_scale.isChecked(),
                     trim_fraction=float(dlg.sp_trim.value()),
                 )
+                aln.require_exportable()
                 out_dir.mkdir(parents=True, exist_ok=True)
                 aligned_ply = out_dir / f"{src.stem}_aligned.ply"
-                mat_path = out_dir / f"{src.stem}_pose.mat4x4"
                 lidarmod.export_ply_cloud(
                     aligned_ply,
                     aln.transform_points(src_cloud.xyz),
                     colors=src_cloud.colors,
                     intensity=src_cloud.intensity,
                 )
-                lidarmod.write_mmvii_mat4x4(aln.matrix_4x4, mat_path)
+                if dlg.cb_scale.isChecked():
+                    mat_path = aln.write_sim3(out_dir / f"{src.stem}_sim3.txt")
+                    self.append_log("Scale applied to aligned PLY. Studio Sim3 is not an InitTLS pose.")
+                else:
+                    mat_path = lidarmod.write_mmvii_mat4x4(aln.matrix_4x4, out_dir / f"{src.stem}_pose.mat4x4")
                 self.append_log(
                     f"TLS ICP aligned {src.name} -> {ref.name}: RMS {aln.rms_before:.4f}m -> {aln.rms_after:.4f}m "
                     f"(scale={aln.scale:.6f}, inliers={aln.inlier_count}, saved {aligned_ply.name} & {mat_path.name})"

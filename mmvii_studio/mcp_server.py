@@ -1233,17 +1233,22 @@ def _tool_align_tls_clouds(args: dict[str, Any], _jobs: JobManager) -> dict[str,
         ),
     )
 
+    if args.get("out_ply") or args.get("out_mat4x4") or args.get("out_sim3"):
+        res.require_exportable()
+    if args.get("out_mat4x4") and args.get("allow_scale"):
+        raise ValueError("MMVII InitTLS requires a rigid pose. Use out_sim3 or out_ply with allow_scale.")
+
     out: dict[str, Any] = {
         "source_cloud": str(src_path),
         "reference_cloud": str(ref_path),
         "allow_scale": bool(args.get("allow_scale", False)),
-        "scale": round(float(res.scale), 8),
-        "translation": [round(float(v), 6) for v in res.translation],
-        "rotation": [[round(float(v), 8) for v in row] for row in res.rotation],
-        "matrix_4x4": [[round(float(v), 8) for v in row] for row in res.matrix_4x4],
-        "rms_before": round(float(res.rms_before), 6),
-        "rms_after": round(float(res.rms_after), 6),
-        "median_error": round(float(res.median_error), 6),
+        "scale": res.scale,
+        "translation": res.translation.tolist(),
+        "rotation": res.rotation.tolist(),
+        "matrix_4x4": res.matrix_4x4.tolist(),
+        "rms_before": res.rms_before,
+        "rms_after": res.rms_after,
+        "median_error": res.median_error,
         "inlier_count": res.inlier_count,
         "iterations": res.iterations,
         "converged": res.converged,
@@ -1253,6 +1258,8 @@ def _tool_align_tls_clouds(args: dict[str, Any], _jobs: JobManager) -> dict[str,
         aligned_xyz = res.transform_points(src_cloud.xyz)
         lidarmod.export_ply_cloud(out_ply, aligned_xyz, colors=src_cloud.colors, intensity=src_cloud.intensity)
         out["out_ply"] = str(out_ply)
+    if args.get("out_sim3"):
+        out["out_sim3"] = str(res.write_sim3(Path(str(args["out_sim3"])).expanduser()))
     if args.get("out_mat4x4"):
         out_mat = Path(str(args["out_mat4x4"])).expanduser()
         lidarmod.write_mmvii_mat4x4(res.matrix_4x4, out_mat)
@@ -1755,7 +1762,7 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
     (
         {
             "name": "align_tls_clouds",
-            "description": "Co-register a source TLS or SfM point cloud (.ply/.pts/.xyz) onto a reference cloud using trimmed Kabsch (6-DoF rigid) or Umeyama (7-DoF Sim3) ICP, optionally exporting an aligned PLY and an MMVII InitTLS PoseMat4x4 transform file.",
+            "description": "Co-register a source TLS or SfM point cloud (.ply/.pts/.xyz) onto a reference cloud using trimmed Kabsch (6-DoF rigid) or Umeyama (7-DoF Sim3) ICP, optionally exporting an aligned PLY, Studio Sim3 or rigid MMVII pose.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1766,7 +1773,8 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
                     "trim_fraction": {"type": "number", "description": "Fraction of closest correspondences kept per iteration (default 0.85)."},
                     "max_correspondence_dist": {"type": "number", "description": "Optional max distance cutoff for correspondences."},
                     "out_ply": {"type": "string", "description": "Optional path to write the transformed source cloud (.ply)."},
-                    "out_mat4x4": {"type": "string", "description": "Optional path to write a 4x4 matrix text file for MMVII InitTLS PoseMat4x4=."},
+                    "out_mat4x4": {"type": "string", "description": "Optional rigid MMVII InitTLS pose. Requires allow_scale=false."},
+                    "out_sim3": {"type": "string", "description": "Studio source-to-reference matrix including scale. Not for MMVII InitTLS."},
                 },
                 "required": ["source_cloud", "reference_cloud"],
             },

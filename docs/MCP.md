@@ -60,7 +60,19 @@ python -m mmvii_studio --mcp
 | `generate_pdf_report` | Generate a multi-page Metashape-style PDF Processing Report |
 | `suggest_workflow` | Inspect photo metadata & companion files to classify the dataset and suggest CRS, steps, and a tailored `BatchPlan` |
 | `inspect_tls_scans` | Inspect ASTM E57 (`.e57`) terrestrial laser scans or PLY/PTS/XYZ clouds for station poses, bounds, sensor metadata, and `MMVII ImportTLS` args |
-| `align_tls_clouds` | Co-register TLS/SfM clouds with 6-DoF rigid or 7-DoF Sim3 trimmed ICP and export aligned PLY + `MMVII InitTLS PoseMat4x4` |
+| `align_tls_clouds` | Co-register TLS/SfM clouds with 6-DoF rigid or 7-DoF Sim3 trimmed ICP and export aligned PLY, Studio Sim3 or rigid MMVII pose |
+
+### TLS registration outputs
+
+Use `out_ply` for a transformed cloud with double-precision XYZ. With `allow_scale=true`, use
+`out_sim3` for the full source-to-reference matrix (a comment followed by four rows).
+The aligned PLY already includes scale. Do not transform it twice.
+Reserve `out_mat4x4` for rigid registration with `allow_scale=false`. MMVII InitTLS
+interprets the upper-left block as a rotation and cannot preserve similarity scale.
+
+Without output paths, inspect `converged` and `inlier_count` before using the transform.
+With zero inliers, `rms_after` and `median_error` are null. Unconverged fits cannot
+export files. Convergence alone does not establish survey accuracy. Check independent control.
 
 ## Resources & Prompts
 - **Resources:** `mmvii-studio://doctor`, `mmvii-studio://spectral-indices`, `mmvii-studio://rig-presets`, `mmvii-studio://benchmarks/presets`, `mmvii-studio://batch-tasks`
