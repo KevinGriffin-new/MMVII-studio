@@ -1,0 +1,56 @@
+MMVII Studio — Third-Party Software Licenses & Notices
+=======================================================
+
+MMVII Studio itself is licensed under the CeCILL-B Free Software License Agreement
+(see LICENSE.md). Self-contained binary distributions (such as the macOS .app / .dmg)
+may bundle some or all of the following open-source components, each distributed under
+its own permissive or dynamically-linked open-source license:
+
+1. IGN MMVII (MicMac v2)
+   - Homepage: https://github.com/micmac-V2/MMVII
+   - License:  CeCILL-B (https://cecill.info/licences/Licence_CeCILL-B_V1-en.txt)
+   - Copyright (c) IGN (Institut national de l'information geographique et forestiere)
+
+2. RTKLIB-EX (rtklibexplorer demo5 — rnx2rtkp, convbin)
+   - Homepage: https://github.com/rtklibexplorer/RTKLIB
+   - License:  BSD-2-Clause
+   - Copyright (c) 2007-2020 T. Takasu; demo5 enhancements by Tim Everett (rtklibexplorer)
+
+3. GDAL (Geospatial Data Abstraction Library)
+   - Homepage: https://gdal.org
+   - License:  MIT / X11
+   - Copyright (c) 1998-2025 Frank Warmerdam, Even Rouault, and GDAL contributors
+
+4. PROJ (Cartographic Projections and Coordinate Transformations Library)
+   - Homepage: https://proj.org
+   - License:  MIT
+   - Copyright (c) 2000-2025 PROJ contributors
+
+5. Apache Xerces-C++
+   - Homepage: https://xerces.apache.org/xerces-c/
+   - License:  Apache-2.0
+   - Copyright (c) The Apache Software Foundation
+
+6. libE57Format
+   - Homepage: https://github.com/asmaloney/libE57Format
+   - License:  Boost Software License 1.0 (BSL-1.0)
+   - Copyright (c) 2010 Kevin Ackley, Andy Maloney, and contributors
+
+7. LLVM OpenMP Runtime (libomp)
+   - Homepage: https://openmp.llvm.org
+   - License:  Apache-2.0 WITH LLVM-exception
+   - Copyright (c) LLVM Project
+
+8. PySide6-Essentials / Qt 6 (dynamically linked shared libraries)
+   - Homepage: https://www.qt.io/qt-for-python
+   - License:  LGPL-3.0-only (dynamically linked under app_packages/PySide6)
+   - Copyright (c) The Qt Company Ltd.
+
+9. Python Runtime & Scientific Stack
+   - Python 3.12 (PSF-2.0)
+   - NumPy, SciPy/VTK/PyVista, Matplotlib, pyproj, tifffile (BSD-3-Clause / MIT)
+   - Pillow (MIT-CMU / HPND)
+
+Full license texts and source archives for bundled binaries are available from the
+respective upstream project homepages listed above and from the MMVII Studio repository
+at https://github.com/KevinGriffin-new/MMVII-studio.

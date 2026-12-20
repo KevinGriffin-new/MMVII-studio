@@ -88,6 +88,15 @@ def main(argv: list[str] | None = None) -> int:
         bundled_roots.append(staged_rnx.parent.parent)
         print(f"Bundled RTKLIB -> {', '.join(str(p) for p in staged_bins)}")
 
+    if bundled_roots:
+        notices = REPO_ROOT / "THIRD_PARTY_LICENSES.txt"
+        if notices.is_file():
+            vendor_parent = bundled_roots[0].parent
+            dst_notices = vendor_parent / "THIRD_PARTY_LICENSES.txt"
+            if notices.resolve() != dst_notices.resolve():
+                import shutil
+                shutil.copy2(notices, dst_notices)
+
     if args.verify:
         import platform
         if platform.system() == "Darwin":

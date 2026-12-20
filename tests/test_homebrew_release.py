@@ -270,3 +270,26 @@ def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
     assert "build_macos_bundle.sh" in gtext
 
 
+def test_allinone_ci_bundling_and_notices():
+    notices = ROOT / "THIRD_PARTY_LICENSES.txt"
+    assert notices.is_file()
+    ntext = notices.read_text(encoding="utf-8")
+    for item in ("CeCILL-B", "RTKLIB-EX", "GDAL", "PROJ", "Xerces-C++", "libE57Format", "LGPL-3.0"):
+        assert item in ntext
+
+    deps_sh = ROOT / "scripts" / "build_bundled_deps_macos.sh"
+    assert deps_sh.is_file()
+    dtext = deps_sh.read_text(encoding="utf-8")
+    assert "bundle_mmvii.py" in dtext
+    assert "--verify" in dtext
+    if shutil.which("bash"):
+        proc = subprocess.run(["bash", "-n", str(deps_sh)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    wf_text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "build_bundled_deps_macos.sh" in wf_text
+    assert "bundled with Studio, ready" in wf_text
+    assert "vendor/rtklib/bin/rnx2rtkp" in wf_text
+
+
+

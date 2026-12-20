@@ -147,11 +147,37 @@ jobs:
               p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
           PY
 
+      - name: Install MMVII & RTKLIB build dependencies (Homebrew)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install cmake ninja ccache proj gdal xerces-c libomp
+
+      - name: Cache compiled MMVII & RTKLIB binaries (arm64)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-macos-arm64-a58374545d93-rtklib-2.5.1
+
+      - name: Build & bundle relocatable MMVII + RTKLIB into Studio
+        run: |
+          chmod +x scripts/build_bundled_deps_macos.sh
+          scripts/build_bundled_deps_macos.sh --cache-dir ~/.cache/mmvii-ci
+
       - name: Build MMVII Studio.app with Briefcase
         run: |
           python -m pip install --upgrade pip briefcase
           briefcase create macOS --no-input
           briefcase build macOS
+
+      - name: Smoke-test bundled MMVII + RTKLIB inside isolated .app environment
+        run: |
+          APP="build/mmvii-studio/macos/app/MMVII Studio.app"
+          OUT="$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$APP/Contents/MacOS/MMVII Studio" --doctor)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "bundled with Studio, ready"
+          echo "$OUT" | grep -q "vendor/rtklib/bin/rnx2rtkp"
 
       - name: Sign, package (.dmg), notarize & staple MMVII Studio.app
         env:
