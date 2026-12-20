@@ -217,12 +217,22 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
         cmd[0] = executable
         manifest["executable_source"] = source
         record()
+        sub_env = {**os.environ, "PROJ_NETWORK": "OFF"}
+        if "PROJ_DATA" not in sub_env or "PROJ_LIB" not in sub_env:
+            try:
+                import pyproj
+                proj_dir = str(pyproj.datadir.get_data_dir())
+                if proj_dir and Path(proj_dir).is_dir():
+                    sub_env.setdefault("PROJ_DATA", proj_dir)
+                    sub_env.setdefault("PROJ_LIB", proj_dir)
+            except Exception:
+                pass
         with log_path.open("wb", buffering=0) as writer, log_path.open("rb", buffering=0) as reader:
             tree = ProcessTree()
             try:
                 proc = tree.start(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                                   stdout=writer, stderr=subprocess.STDOUT,
-                                  env={**os.environ, "PROJ_NETWORK": "OFF"})
+                                  env=sub_env)
                 manifest["pid"] = proc.pid
                 record()
                 while True:

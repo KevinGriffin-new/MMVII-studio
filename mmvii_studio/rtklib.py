@@ -39,10 +39,15 @@ class RtklibError(RuntimeError):
 
 
 def find_rnx2rtkp(hint: str | None = None) -> str | None:
-    """The given path, then the RNX2RTKP env var, then PATH."""
+    """The given path, then the RNX2RTKP env var, then Studio's bundled vendor binary, then PATH."""
+    from . import env_discovery
+
     for c in (hint, os.environ.get("RNX2RTKP")):
         if c and Path(c).is_file():
             return c
+    bundled = env_discovery.bundled_rtklib_path()
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
     return shutil.which("rnx2rtkp") or shutil.which("rnx2rtkp.exe")
 
 

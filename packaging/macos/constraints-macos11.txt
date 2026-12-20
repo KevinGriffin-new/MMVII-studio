@@ -1,0 +1,15 @@
+# Verified prebuilt wheel constraints for Intel macOS 11 (Big Sur, x86_64, Darwin 20.6.0)
+# on Python 3.12 (e.g. MacPorts python312).
+#
+# Usage:
+#   pip install --prefer-binary -c packaging/macos/constraints-macos11.txt -e ".[test]"
+#
+# Rationale:
+# - PySide6 6.8+ requires macOS 12+; 6.7.3 is the last Qt 6 wheel targeting macOS 11.
+# - VTK 9.4+ dropped macosx_11_0_x86_64 wheels.
+# - pyproj 3.8.0+ dropped macosx_11_0_x86_64 wheels (falls back to sdist needing PROJ_DIR).
+PySide6-Essentials>=6.5,<6.8
+PySide6-Addons>=6.5,<6.8
+shiboken6>=6.5,<6.8
+vtk<9.4
+pyproj>=3.6,<3.8
