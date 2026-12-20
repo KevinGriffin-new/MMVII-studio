@@ -99,7 +99,12 @@ def find_mmvii() -> str | None:
 
 class MMVIIError(RuntimeError):
     def __init__(self, cmd: list[str], output: str, *, reason="command failed", returncode=None):
-        super().__init__(f"MMVII {reason}: {subprocess.list2cmdline(cmd)}")
+        message = f"MMVII {reason}: {subprocess.list2cmdline(cmd)}"
+        if "OriPoseEstimRelAllPairs" in cmd:
+            child = re.search(r"Syscall for \[.*?\b(OriPoseEstimRelPairsOf1Im [^\]\r\n]+)\]", output)
+            if child:
+                message += f"\nFailed subcommand: {child.group(1)}"
+        super().__init__(message)
         self.cmd, self.output, self.returncode = cmd, output, returncode
 
 
