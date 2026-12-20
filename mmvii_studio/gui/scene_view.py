@@ -122,7 +122,22 @@ class SceneView(QWidget):
             self.boxes[name] = cb
             bar.addWidget(cb)
 
-        bar.addSpacing(8)
+        self._lay.addLayout(bar)
+        bar = QHBoxLayout()
+        self._cloud_poly = None
+        self._display_pc = None
+        self._display_rgb = None
+        self.cloud_loader = None
+        self.budget = QComboBox()
+        for label, limit in (("Fast · 250k", 250_000), ("Balanced · 1M", 1_000_000), ("Full", None)):
+            self.budget.addItem(label, limit)
+        self.budget.setCurrentIndex(1)
+        self.budget.setToolTip("Display only. Full loads all points and can require substantial memory.")
+        self.budget.currentIndexChanged.connect(self._budget_changed)
+        bar.addWidget(QLabel("Points"))
+        bar.addWidget(self.budget)
+        self.count_label = QLabel()
+        bar.addWidget(self.count_label)
         bar.addWidget(QLabel("Cloud:"))
         self.cloud_mode = QComboBox()
         self.cloud_mode.addItems(list(CLOUD_MODES))
@@ -197,10 +212,59 @@ class SceneView(QWidget):
         p.reset_camera()
         p.render()
 
+    def _colors(self):
+        mode = self.cloud_mode.currentText()
+        if self._display_rgb is not None and (mode == "Colors" or
+                (self._cloud_obj is None and mode != "Elevation")):
+            rgb = self._display_rgb
+        else:
+            rgb = densemod.colorize_cloud_by_mode(self._display_pc, mode)
+        return (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+
     def _recolor_cloud(self):
-        if self._pending is None or self.plotter is None:
+        if self._cloud_poly is None:
             return
-        self.set_data(*self._pending[0], **self._pending[1])
+        self._cloud_poly.point_data["RGB"][:] = self._colors()
+        self._cloud_poly.Modified()
+        self.plotter.render()
+
+    def _budget_changed(self):
+        if not self._pending or self._pending[1]["cloud"] is None:
+            return
+        data = self._pending[1]
+        if self.cloud_loader is not None:
+            cloud, pc, _ = self.cloud_loader()
+            if pc is None:
+                return
+            data.update(cloud=cloud, cloud_obj=pc)
+            self._cloud_obj = pc
+        if self.plotter is not None:
+            for actor in self._actors["Dense cloud"]:
+                self.plotter.remove_actor(actor, reset_camera=False, render=False)
+            self._actors["Dense cloud"].clear()
+            self._draw_cloud()
+            self._toggle("Dense cloud", self.boxes["Dense cloud"].isChecked())
+
+    def _draw_cloud(self):
+        import pyvista as pv
+        xyz, rgb = self._pending[1]["cloud"]
+        pc = self._cloud_obj
+        total = pc.total if pc is not None else len(xyz)
+        limit = self.budget.currentData()
+        idx = slice(None)
+        if limit and len(xyz) > limit:
+            idx = np.sort(np.random.default_rng(0).choice(len(xyz), limit, replace=False))
+        props = {k: v[idx] for k, v in pc.props.items()} if pc is not None else {}
+        self._display_pc = geodata.PointCloud(xyz[idx], props, total)
+        self._display_rgb = None if rgb is None else np.asarray(rgb)[idx]
+        self.count_label.setText(f"{len(self._display_pc.xyz):,} / {total:,}")
+        self.boxes["Dense cloud"].setText(f"Dense cloud ({total:,})")
+        poly = pv.PolyData(self._display_pc.xyz - self._origin)
+        poly.point_data["RGB"] = self._colors()
+        self._cloud_poly = poly
+        self._add("Dense cloud", self.plotter.add_mesh(
+            poly, style="points", scalars="RGB", rgb=True, point_size=2,
+            render_points_as_spheres=False, reset_camera=False, render=False))
 
     def set_data(self, cams, gcps, note: str = "", aligned: list[SceneCamera] | None = None,
                  image_size: tuple[float, float, float] | None = None, targets=None, cloud=None,
@@ -215,9 +279,9 @@ class SceneView(QWidget):
         aligned, mmvii_aligned, targets = aligned or [], mmvii_aligned or [], targets or []
         if isinstance(cloud, geodata.PointCloud):
             cloud_obj = cloud
-            cloud = (cloud.xyz, cloud.rgb())
+            cloud = (cloud.xyz, None)
         elif cloud_obj is not None and cloud is None:
-            cloud = (cloud_obj.xyz, cloud_obj.rgb())
+            cloud = (cloud_obj.xyz, None)
         self._cloud_obj = cloud_obj
         if region is not None:
             self._region = region
@@ -281,19 +345,10 @@ class SceneView(QWidget):
             mesh = frusta(list(self._mmvii_cams.values()), self._mmvii_size, depth) if self._mmvii_size else None
             if mesh is not None:
                 self._add("MMVII cameras", p.add_mesh(mesh, color=MMVII_COLOR, line_width=1.5))
+        self._display_pc = self._display_rgb = self._cloud_poly = None
+        self.count_label.clear()
         if cloud is not None and len(cloud[0]):
-            mode = self.cloud_mode.currentText()
-            if self._cloud_obj is not None:
-                rgb01 = densemod.colorize_cloud_by_mode(self._cloud_obj, mode)
-            elif mode == "Elevation":
-                tmp_pc = geodata.PointCloud(np.asarray(cloud[0], dtype=np.float64), {}, len(cloud[0]))
-                rgb01 = densemod.colorize_cloud_by_mode(tmp_pc, "Elevation")
-            else:
-                rgb01 = np.asarray(cloud[1], dtype=np.float32)
-            self._add("Dense cloud", p.add_points(
-                cloud[0] - o, scalars=(np.clip(rgb01, 0.0, 1.0) * 255).astype(np.uint8),
-                rgb=True, point_size=2, render_points_as_spheres=False,
-            ))
+            self._draw_cloud()
         if mesh_data is not None and mesh_data.n_faces > 0:
             import pyvista as pv
             tri = np.hstack([np.full((mesh_data.n_faces, 1), 3, dtype=np.int32), mesh_data.faces]).ravel()
