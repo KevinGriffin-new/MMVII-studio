@@ -236,6 +236,7 @@ flowchart TB
 | **Phase 5** | `feat/dense-dem-true-ortho` | Merged (`v0.1.0+`) | Dense MVS providers; 3D region box & cloud modes; PDAL/NumPy ground classification; DSM/DTM + GeoJSON/DXF contours; True-Ortho occlusion & color balancing, Slope/Aspect, and `Draw Patch` seamlines |
 | **Phase 6** | `feat/mesh-batch-scripting` | Merged (`v0.1.0+`) | 2.5D DEM surface mesh (OBJ+MTL+texture) & OpenMVS commands; 2D/3D shapes, elevation profile & stockpile volume; `Batch Process` runner; `studio_api` Python console & `-r script.py`; 4-page PDF Processing Report |
 | **Phase 7** | `feat/multispectral-ortho` + PRs #24–#26 | Merged (`v0.1.6`) | Full multi-band multispectral rig orthomosaic + `NDVI`/`NDRE`/`GNDVI`; No-GPS / `LOCAL` EngineeringCRS + demo generators & tutorials; MCP Server Tier 1 + Tier 2 (24 JSON-RPC tools); Phase 5–7 CI benchmarks & hot-path acceleration (`3.2×` ortho, `3.0×` MS ortho, `2.6×` PMF); signed/notarized macOS DMG & Homebrew Tap |
+| **Phase 8** | PRs #27–#34 | Merged / Active | **8A:** External Camera Reference CSV + 3D GNSS antenna lever-arm offset + shadow-tolerant background Image Masks; **8B:** Planar & vertical building-facade orthomosaics (`OrthoPlane` + SVD best-fit); **Wizard:** Metadata-driven Import & Workflow Wizard (GUI + `--wizard` + MCP); **8C:** ASTM E57 container reader, 360° TLS preview, rigid/Sim3 ICP co-registration, and `MMVII ImportTLS`/`InitTLS`/`OriBundleAdj` LiDAR wrappers; **Packaging:** Self-contained notarized Intel Big Sur 11+ & Apple Silicon DMGs with relocated MMVII + RTKLIB |
 
 ---
 
@@ -243,20 +244,20 @@ flowchart TB
 
 Tracking end-to-end coverage against every official dataset published on [Agisoft Metashape Sample Data](https://www.agisoft.com/downloads/sample-data/):
 
-| # | Agisoft Sample Dataset | Status (`v0.1.6`) | What Works Today | Remaining Gap / Next Phase |
+| # | Agisoft Sample Dataset | Status (`v0.1.7`) | What Works Today | Remaining Gap / Next Phase |
 |---|---|---|---|---|
 | 1 | **Coded targets** (6 imgs, 3 targets) | **Ready** | No-GPS `LOCAL` metric frame, MMVII coded-target detection, `MarkerStore`, scale bars | Verify end-to-end against the real sample archive |
-| 2 | **Aerial images (with GCPs + camera CSV + GNSS offset)** | **Nearly ready** | Aerial SfM, GCP import/pinning, DSM/DTM, contours, True-Ortho, ASPRS 2024 QC | **Phase 8A:** Import external Camera Reference CSV (X/Y/Z + Y/P/R) and GNSS antenna lever-arm offset |
-| 3 | **Building** (50 terrestrial facade imgs, 3D model + planar ortho) | **Partial** | No-GPS `LOCAL` frame, terrestrial SfM, dense cloud, 3D viewer | **Phase 8B:** Planar / vertical-facade orthomosaic projection (`XZ`/`YZ`/3-point plane in `ortho.py`) + **Phase 9** arbitrary-topology 3D mesh |
-| 4 | **Witcher** (239 turntable imgs + background image for masks) | **Partial** | No-GPS `LOCAL` frame, close-range alignment | **Phase 8A:** Image Masks (automatic background-difference masking + mask editor/storage applied to tie-point matching & ortho) |
+| 2 | **Aerial images (with GCPs + camera CSV + GNSS offset)** | **Ready** | Aerial SfM, external Camera Reference CSV (X/Y/Z + Y/P/R), 3D GNSS lever-arm offset, GCPs, DSM/DTM, contours, True-Ortho, ASPRS 2024 QC | Verify end-to-end against the real sample archive |
+| 3 | **Building** (50 terrestrial facade imgs, 3D model + planar ortho) | **Nearly ready** | No-GPS `LOCAL` frame, terrestrial SfM, dense cloud, **planar & vertical-facade orthomosaics** (`OrthoPlane` XZ/YZ/3-pt/SVD) | **Phase 9:** Arbitrary-topology 3D surface mesh & texturing beyond 2.5D DEM |
+| 4 | **Witcher** (239 turntable imgs + background image for masks) | **Ready (alignment/masks)** | No-GPS `LOCAL` frame, shadow-tolerant automatic background-difference **Image Masks** filtered during tie-point matching | **Phase 9:** Arbitrary-topology 3D turntable mesh & UV texturing |
 | 5 | **Interior** (391 terrestrial interior imgs) | **Partial** | No-GPS `LOCAL` frame, SfM, OpenMVS/COLMAP dense MVS | **Phase 9:** Full arbitrary-topology 3D surface mesh & texturing (OpenMVS `ReconstructMesh`/`TextureMesh` or Poisson 3D reconstruction beyond 2.5D DEM heightfield) |
-| 6 | **Terrestrial LiDAR** (9 E57 scans + panoramas) | **MMVII backend exists** | MMVII C++ compiles `libE57Format` and includes `ImportTLS` + `Bundle_LidarPhotogra` | **Phase 8C:** Studio E57 reader/preview, `ImportTLS` UI/CLI wrapper, and joint TLS + photogrammetry bundle adjustment |
+| 6 | **Terrestrial LiDAR** (9 E57 scans + panoramas) | **Ready** | Pure-Python ASTM E57 container/pose reader, PLY/PTS/XYZ loader, 360° equirectangular preview, rigid & Sim3 ICP co-registration, `MMVII ImportTLS`/`InitTLS`/`OriBundleAdj` (`LidarPhotogra`/`LidarPhoto`/`LidarLidar`) UI & MCP tools | Verify multi-station bundle adjustment on the 9-scan sample archive |
 | 7 | **Aerial LiDAR** (148M pts + trajectory) | **Planned** | PLY viewer, PDAL/NumPy ground class, DSM/DTM | **Phase 9:** LAS/LAZ ingest (`laspy`/PDAL), out-of-core decimation/LOD for 100M+ point clouds, and SBET/ASCII trajectory import |
 | 8 | **Depth images** (29 iPad Pro RGB-D imgs) | **Planned** | RGB ingest & SfM | **Phase 10:** Extract embedded Apple HEIC/JPEG auxiliary depth maps (or paired 16-bit depth PNGs) and fuse RGB-D depth into dense clouds |
 | 9 | **Spherical panorama** (73 single-station imgs) | **Planned** | — | **Phase 10:** Single-station pure-rotation (3-DOF) camera solver and equirectangular 360° panorama stitching/blending |
 | 10 | **Spherical panoramas** (9 equirectangular 360° interior panos) | **Planned** | — | **Phase 10:** Spherical/equirectangular camera model (`lon/lat` rays) for alignment, tie points, and 360° Photo Viewer |
 
 ### Platform & Packaging Track
-- **macOS Apple Silicon (`arm64`):** Signed & notarized Briefcase `.dmg` (Cask) + offline wheelhouse (Formula) live in `v0.1.6`, plus `Formula/rtklib.rb` (`RTKLIB-EX v2.5.1`).
-- **macOS Intel (`x86_64`, Big Sur 11.7+):** Verified `227 passed` on macOS 11.7.11 with `PySide6-Essentials<6.8`, `vtk<9.4`, `pyproj<3.8`; next step is validating native MMVII C++ + `rnx2rtkp` on `x86_64` Big Sur and adding optional `on_intel` macOS wheelhouse/DMG packaging.
+- **macOS Apple Silicon (`arm64`):** Signed & notarized all-in-one Briefcase `.dmg` (Cask) with bundled MMVII + relocated `.dylib`s + RTKLIB-EX + `THIRD_PARTY_LICENSES.txt`, plus offline wheelhouse (Formula) & `Formula/rtklib.rb`.
+- **macOS Intel (`x86_64`, Big Sur 11.7+):** Verified **72/72 MMVII `Bench 1`**, **RTKLIB-EX v2.5.1**, **233/233 Studio tests**, and **Apple Developer-ID signed, notarized & stapled HFS+ all-in-one `.dmg`** natively on an Early-2015 Intel MacBook Pro (`MacBookPro12,1`, macOS 11.7.11) — documented in `docs/BUILD-macos-intel.md` with dual-architecture Cask support (`arch arm: "arm64", intel: "x86_64"`).
 

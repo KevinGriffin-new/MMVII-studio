@@ -59,6 +59,8 @@ python -m mmvii_studio --mcp
 | `run_batch_plan` | Run a multi-step `BatchPlan` from a saved JSON file or inline step list |
 | `generate_pdf_report` | Generate a multi-page Metashape-style PDF Processing Report |
 | `suggest_workflow` | Inspect photo metadata & companion files to classify the dataset and suggest CRS, steps, and a tailored `BatchPlan` |
+| `inspect_tls_scans` | Inspect ASTM E57 (`.e57`) terrestrial laser scans or PLY/PTS/XYZ clouds for station poses, bounds, sensor metadata, and `MMVII ImportTLS` args |
+| `align_tls_clouds` | Co-register TLS/SfM clouds with 6-DoF rigid or 7-DoF Sim3 trimmed ICP and export aligned PLY + `MMVII InitTLS PoseMat4x4` |
 
 ## Resources & Prompts
 - **Resources:** `mmvii-studio://doctor`, `mmvii-studio://spectral-indices`, `mmvii-studio://rig-presets`, `mmvii-studio://benchmarks/presets`, `mmvii-studio://batch-tasks`

@@ -63,6 +63,7 @@ from .sfm_dialogs import (AnalyzeQualityDialog, CleanTiePointsDialog,
                           NativeAlignDialog, OptimizeCamerasDialog)
 from .targets_ms_dialogs import (CalibrateReflectanceDialog, DetectTargetsDialog,
                                  PrintTargetsDialog, RigCalibrationDialog, ScaleBarsDialog)
+from .lidar_dialog import TerrestrialLidarDialog
 from .wizard_dialog import ImportWorkflowWizardDialog
 from .workspace_dock import WorkspacePane
 
@@ -325,6 +326,7 @@ class MainWindow(QMainWindow):
         self.act_ms_products = self._action(m, "Build &Products (Metashape reference)…",
                                             self.metashape_products)
         self.act_ortho = self._action(m, "Build &Orthomosaic (Studio differential / True-Ortho)…", self.orthorectify)
+        self.act_import_tls = self._action(m, "Import Terrestrial &LiDAR (E57 / TLS)…", self.open_terrestrial_lidar)
         m.addSeparator()
         self.act_batch_process = self._action(m, "&Batch Process…", self.run_batch_process)
         m.addSeparator()
@@ -2456,5 +2458,70 @@ class MainWindow(QMainWindow):
             f"Import Wizard: {rec.title} [{rec.workflow_id}] (CRS={rec.recommended_crs})"
             + (f" — first step: {rec.steps[0].title} ({rec.steps[0].menu_or_tool})" if rec.steps else "")
         )
+
+    def open_terrestrial_lidar(self):
+        from PIL import Image
+        from .. import lidar as lidarmod
+
+        root = self.project.root if self.project else None
+        dlg = TerrestrialLidarDialog(project_root=root, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        src = dlg.source_path()
+        if src is None or not src.is_file():
+            QMessageBox.information(self, "Terrestrial LiDAR", "Select an existing .e57, .ply, .pts, or .xyz file.")
+            return
+
+        work_dir = root if root is not None else src.parent
+        out_dir = work_dir / "Studio-TLS"
+        mode = dlg.action_mode()
+        if mode == "import_tls":
+            args = dlg.import_tls_args()
+            try:
+                res = mmvii.run_job(args, work_dir, on_log=self.append_log)
+                self.append_log(f"MMVII ImportTLS finished ({res.elapsed_s:.1f}s): {' '.join(args)}")
+            except Exception as e:
+                QMessageBox.critical(self, "MMVII ImportTLS", str(e))
+        elif mode == "icp_align":
+            ref = dlg.reference_path()
+            if ref is None or not ref.is_file():
+                QMessageBox.information(self, "ICP Co-Registration", "Select a reference point cloud (.ply/.xyz/.pts).")
+                return
+            try:
+                src_cloud = lidarmod.load_tls_cloud(src)
+                ref_cloud = lidarmod.load_tls_cloud(ref)
+                aln = lidarmod.align_tls_to_reference(
+                    src_cloud.xyz,
+                    ref_cloud.xyz,
+                    allow_scale=dlg.cb_scale.isChecked(),
+                    trim_fraction=float(dlg.sp_trim.value()),
+                )
+                out_dir.mkdir(parents=True, exist_ok=True)
+                aligned_ply = out_dir / f"{src.stem}_aligned.ply"
+                mat_path = out_dir / f"{src.stem}_pose.mat4x4"
+                lidarmod.export_ply_cloud(
+                    aligned_ply,
+                    aln.transform_points(src_cloud.xyz),
+                    colors=src_cloud.colors,
+                    intensity=src_cloud.intensity,
+                )
+                lidarmod.write_mmvii_mat4x4(aln.matrix_4x4, mat_path)
+                self.append_log(
+                    f"TLS ICP aligned {src.name} -> {ref.name}: RMS {aln.rms_before:.4f}m -> {aln.rms_after:.4f}m "
+                    f"(scale={aln.scale:.6f}, inliers={aln.inlier_count}, saved {aligned_ply.name} & {mat_path.name})"
+                )
+            except Exception as e:
+                QMessageBox.critical(self, "ICP Co-Registration", str(e))
+        else:
+            try:
+                cloud = lidarmod.load_tls_cloud(src)
+                rgb, _ = lidarmod.render_equirectangular_preview(cloud)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_png = out_dir / f"{src.stem}_equirectangular.png"
+                Image.fromarray(rgb, mode="RGB").save(out_png)
+                self.append_log(f"Saved 360° TLS preview -> {out_png}")
+            except Exception as e:
+                QMessageBox.critical(self, "Terrestrial LiDAR Preview", str(e))
+
 
 

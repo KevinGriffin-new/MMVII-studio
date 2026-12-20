@@ -1150,6 +1150,116 @@ def _tool_suggest_workflow(args: dict[str, Any], _jobs: JobManager) -> dict[str,
     return rec.to_dict()
 
 
+def _tool_inspect_tls_scans(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import lidar as lidarmod
+
+    target = Path(str(args.get("path") or args.get("project_dir") or "")).expanduser()
+    if not target.exists():
+        raise FileNotFoundError(f"Path not found: {target}")
+
+    files = [target] if target.is_file() else lidarmod.discover_tls_files(target)
+    entries: list[dict[str, Any]] = []
+    for f in files:
+        ext = f.suffix.lower()
+        if ext == ".e57":
+            summary = lidarmod.inspect_e57(f)
+            scans_out = []
+            for s in summary.scans:
+                scans_out.append({
+                    "index": s.index,
+                    "guid": s.guid,
+                    "name": s.name,
+                    "description": s.description,
+                    "point_count": s.point_count,
+                    "rows": s.rows,
+                    "cols": s.cols,
+                    "is_structured": s.is_structured,
+                    "pose_translation": list(s.pose_translation),
+                    "pose_quaternion_wxyz": list(s.pose_quaternion_wxyz),
+                    "cartesian_bounds": list(s.cartesian_bounds) if s.cartesian_bounds else None,
+                    "sensor_vendor": s.sensor_vendor,
+                    "sensor_model": s.sensor_model,
+                    "sensor_serial": s.sensor_serial,
+                    "fields": list(s.fields),
+                })
+            station = summary.scans[0].name if summary.scans else f.stem
+            entries.append({
+                "path": str(f),
+                "format": "e57",
+                "version": f"{summary.major_version}.{summary.minor_version}",
+                "file_size_bytes": summary.file_size_bytes,
+                "total_points": summary.total_points,
+                "scan_count": len(summary.scans),
+                "scans": scans_out,
+                "suggested_import_tls_args": lidarmod.build_import_tls_args(f, station, station),
+            })
+        else:
+            cloud = lidarmod.load_tls_cloud(f, max_points=int(args.get("max_points", 100000)))
+            lo, hi = cloud.bounds()
+            entries.append({
+                "path": str(f),
+                "format": ext.lstrip("."),
+                "point_count": cloud.count,
+                "has_colors": cloud.colors is not None,
+                "has_intensity": cloud.intensity is not None,
+                "bounds_min": [round(float(v), 6) for v in lo],
+                "bounds_max": [round(float(v), 6) for v in hi],
+                "suggested_import_tls_args": lidarmod.build_import_tls_args(f, f.stem, f.stem),
+            })
+    return {"target": str(target), "file_count": len(entries), "files": entries}
+
+
+def _tool_align_tls_clouds(args: dict[str, Any], _jobs: JobManager) -> dict[str, Any]:
+    from . import lidar as lidarmod
+
+    src_path = Path(str(args["source_cloud"])).expanduser()
+    ref_path = Path(str(args["reference_cloud"])).expanduser()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source cloud not found: {src_path}")
+    if not ref_path.is_file():
+        raise FileNotFoundError(f"Reference cloud not found: {ref_path}")
+
+    src_cloud = lidarmod.load_tls_cloud(src_path)
+    ref_cloud = lidarmod.load_tls_cloud(ref_path)
+    res = lidarmod.align_tls_to_reference(
+        src_cloud.xyz,
+        ref_cloud.xyz,
+        allow_scale=bool(args.get("allow_scale", False)),
+        max_iterations=int(args.get("max_iterations", 40)),
+        trim_fraction=float(args.get("trim_fraction", 0.85)),
+        max_correspondence_dist=(
+            float(args["max_correspondence_dist"])
+            if args.get("max_correspondence_dist") is not None else None
+        ),
+    )
+
+    out: dict[str, Any] = {
+        "source_cloud": str(src_path),
+        "reference_cloud": str(ref_path),
+        "allow_scale": bool(args.get("allow_scale", False)),
+        "scale": round(float(res.scale), 8),
+        "translation": [round(float(v), 6) for v in res.translation],
+        "rotation": [[round(float(v), 8) for v in row] for row in res.rotation],
+        "matrix_4x4": [[round(float(v), 8) for v in row] for row in res.matrix_4x4],
+        "rms_before": round(float(res.rms_before), 6),
+        "rms_after": round(float(res.rms_after), 6),
+        "median_error": round(float(res.median_error), 6),
+        "inlier_count": res.inlier_count,
+        "iterations": res.iterations,
+        "converged": res.converged,
+    }
+    if args.get("out_ply"):
+        out_ply = Path(str(args["out_ply"])).expanduser()
+        aligned_xyz = res.transform_points(src_cloud.xyz)
+        lidarmod.export_ply_cloud(out_ply, aligned_xyz, colors=src_cloud.colors, intensity=src_cloud.intensity)
+        out["out_ply"] = str(out_ply)
+    if args.get("out_mat4x4"):
+        out_mat = Path(str(args["out_mat4x4"])).expanduser()
+        lidarmod.write_mmvii_mat4x4(res.matrix_4x4, out_mat)
+        out["out_mat4x4"] = str(out_mat)
+    return out
+
+
 # ---------------- Tool Registry (Schemas + Dispatch) ----------------
 
 TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], dict[str, Any]]]] = [
@@ -1626,6 +1736,42 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
             },
         },
         _tool_suggest_workflow,
+    ),
+    (
+        {
+            "name": "inspect_tls_scans",
+            "description": "Inspect ASTM E57 (.e57) terrestrial laser scans or PLY/PTS/XYZ point clouds (or scan a directory), returning station GUIDs, sensor models, quaternion poses, bounds, point counts, and suggested MMVII ImportTLS CLI args.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to a .e57/.ply/.pts/.xyz file or folder containing TLS scans."},
+                    "project_dir": {"type": "string", "description": "Alias for path when scanning a project folder."},
+                    "max_points": {"type": "integer", "description": "Max points to sample when inspecting PLY/ASCII clouds (default 100000)."},
+                },
+            },
+        },
+        _tool_inspect_tls_scans,
+    ),
+    (
+        {
+            "name": "align_tls_clouds",
+            "description": "Co-register a source TLS or SfM point cloud (.ply/.pts/.xyz) onto a reference cloud using trimmed Kabsch (6-DoF rigid) or Umeyama (7-DoF Sim3) ICP, optionally exporting an aligned PLY and an MMVII InitTLS PoseMat4x4 transform file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_cloud": {"type": "string", "description": "Path to the source point cloud to align (.ply/.pts/.xyz)."},
+                    "reference_cloud": {"type": "string", "description": "Path to the target/reference point cloud (.ply/.pts/.xyz)."},
+                    "allow_scale": {"type": "boolean", "description": "Estimate uniform scale (7-DoF Sim3) for unscaled No-GPS photo clouds (default false)."},
+                    "max_iterations": {"type": "integer", "description": "Max ICP iterations (default 40)."},
+                    "trim_fraction": {"type": "number", "description": "Fraction of closest correspondences kept per iteration (default 0.85)."},
+                    "max_correspondence_dist": {"type": "number", "description": "Optional max distance cutoff for correspondences."},
+                    "out_ply": {"type": "string", "description": "Optional path to write the transformed source cloud (.ply)."},
+                    "out_mat4x4": {"type": "string", "description": "Optional path to write a 4x4 matrix text file for MMVII InitTLS PoseMat4x4=."},
+                },
+                "required": ["source_cloud", "reference_cloud"],
+            },
+        },
+        _tool_align_tls_clouds,
     ),
 ]
 
