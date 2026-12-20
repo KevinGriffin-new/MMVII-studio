@@ -2509,7 +2509,7 @@ class MainWindow(QMainWindow):
                     mat_path = aln.write_sim3(out_dir / f"{src.stem}_sim3.txt")
                     self.append_log("Scale applied to aligned PLY. Studio Sim3 is not an InitTLS pose.")
                 else:
-                    mat_path = lidarmod.write_mmvii_mat4x4(aln.matrix_4x4, out_dir / f"{src.stem}_pose.mat4x4")
+                    mat_path = aln.write_init_tls_pose(out_dir / f"{src.stem}_pose.mat4x4")
                 self.append_log(
                     f"TLS ICP aligned {src.name} -> {ref.name}: RMS {aln.rms_before:.4f}m -> {aln.rms_after:.4f}m "
                     f"(scale={aln.scale:.6f}, inliers={aln.inlier_count}, saved {aligned_ply.name} & {mat_path.name})"

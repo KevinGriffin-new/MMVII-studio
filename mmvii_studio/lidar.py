@@ -130,6 +130,20 @@ class TLSAlignmentResult:
             raise ValueError(f"ICP did not converge ({self.inlier_count} inliers). "
                              "Check overlap, initial pose and distance threshold before exporting.")
 
+    def write_init_tls_pose(self, out_path: Path) -> Path:
+        """Export a scanner-to-reference fit for InitTLS with InvMat4x4=false.
+
+        InitTLS takes reference-to-scanner coordinates and applies its own
+        scanner-to-camera axis conversion. Keep the ICP matrix forward.
+        """
+        self.require_exportable()
+        if not math.isclose(self.scale, 1.0, abs_tol=1e-12, rel_tol=0):
+            raise ValueError("MMVII InitTLS requires a rigid pose. Export Studio Sim3 instead.")
+        pose = np.eye(4)
+        pose[:3, :3] = self.rotation.T
+        pose[:3, 3] = -(self.rotation.T @ self.translation)
+        return write_mmvii_mat4x4(pose, out_path)
+
     def write_sim3(self, out_path: Path) -> Path:
         """Save the full source-to-reference similarity, including scale, in Studio format."""
         self.require_exportable()
@@ -161,7 +175,7 @@ def quaternion_wxyz_to_matrix(q: Sequence[float]) -> np.ndarray:
 
 
 def write_mmvii_mat4x4(matrix_4x4: np.ndarray, out_path: Path) -> Path:
-    """Write a 4x4 transform matrix text file compatible with ``MMVII InitTLS PoseMat4x4=``."""
+    """Write a rigid reference-to-scanner matrix verbatim. For ICP use TLSAlignmentResult.write_init_tls_pose."""
     M = np.asarray(matrix_4x4, dtype=np.float64)
     if M.shape != (4, 4):
         raise ValueError(f"Expected 4x4 matrix, got {M.shape}")

@@ -1262,7 +1262,7 @@ def _tool_align_tls_clouds(args: dict[str, Any], _jobs: JobManager) -> dict[str,
         out["out_sim3"] = str(res.write_sim3(Path(str(args["out_sim3"])).expanduser()))
     if args.get("out_mat4x4"):
         out_mat = Path(str(args["out_mat4x4"])).expanduser()
-        lidarmod.write_mmvii_mat4x4(res.matrix_4x4, out_mat)
+        res.write_init_tls_pose(out_mat)
         out["out_mat4x4"] = str(out_mat)
     return out
 
@@ -1773,7 +1773,7 @@ TOOL_SPECS: list[tuple[dict[str, Any], Callable[[dict[str, Any], JobManager], di
                     "trim_fraction": {"type": "number", "description": "Fraction of closest correspondences kept per iteration (default 0.85)."},
                     "max_correspondence_dist": {"type": "number", "description": "Optional max distance cutoff for correspondences."},
                     "out_ply": {"type": "string", "description": "Optional path to write the transformed source cloud (.ply)."},
-                    "out_mat4x4": {"type": "string", "description": "Optional rigid MMVII InitTLS pose. Requires allow_scale=false."},
+                    "out_mat4x4": {"type": "string", "description": "Rigid reference-to-scanner pose for InitTLS (InvMat4x4=false). Requires allow_scale=false."},
                     "out_sim3": {"type": "string", "description": "Studio source-to-reference matrix including scale. Not for MMVII InitTLS."},
                 },
                 "required": ["source_cloud", "reference_cloud"],

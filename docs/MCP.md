@@ -67,8 +67,15 @@ python -m mmvii_studio --mcp
 Use `out_ply` for a transformed cloud with double-precision XYZ. With `allow_scale=true`, use
 `out_sim3` for the full source-to-reference matrix (a comment followed by four rows).
 The aligned PLY already includes scale. Do not transform it twice.
-Reserve `out_mat4x4` for rigid registration with `allow_scale=false`. MMVII InitTLS
-interprets the upper-left block as a rotation and cannot preserve similarity scale.
+For a rigid fit with the scanner as source, `out_mat4x4` writes the **reference-to-scanner**
+matrix for MMVII `InitTLS PoseMat4x4=...`. Leave `InvMat4x4` at its default of false.
+The JSON `matrix_4x4` maps source to reference, so it is the inverse of the pose file.
+Use the same scanner axes as the imported scan. If you changed axes or verticalized the scan
+during import, express the source in that frame before alignment. InitTLS applies its own
+camera-axis conversion and cannot preserve similarity scale.
+
+Earlier Studio builds wrote the forward ICP matrix to the rigid pose file. Regenerate those
+files or use `InvMat4x4=true` only for an old forward rigid matrix.
 
 Without output paths, inspect `converged` and `inlier_count` before using the transform.
 With zero inliers, `rms_after` and `median_error` are null. Unconverged fits cannot
