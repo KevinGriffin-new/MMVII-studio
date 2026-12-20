@@ -52,7 +52,7 @@ def prepare(data, root, *, frames=FRAMES, link_images=False):
     return {i.path: project_xyz(i.lon, i.lat, i.alt) for i in project.images}
 
 
-def reconstruct(root, gps):
+def reconstruct(root, gps, *, step_timeout=600):
     import cv2
     cv2.setNumThreads(4)
     cv2.setRNGSeed(0)
@@ -66,11 +66,11 @@ def reconstruct(root, gps):
     mmvii.register_camera(root, "DSC-RX1R", (6., 6.), (36., 24.), (6000, 4000), overwrite=True)
     nixy = Path("Studio-TiePoints/Studio/tracks.nixy")
     mmvii.run(tiepoints.build_import_tiep_cmd(nixy, "Studio"), cwd=root)
-    sfm.run_align_pipeline(root, sfm.AlignConfig(image_pattern=PATTERN))
+    sfm.run_align_pipeline(root, sfm.AlignConfig(image_pattern=PATTERN), step_timeout=step_timeout)
 
     def adjust(**kwargs):
         cfg = sfm.OptimizeConfig(image_pattern=PATTERN, tiep_dir="Studio", tiep_attenuation=3, **kwargs)
-        ori = sfm.run_optimize_cameras(root, cfg).orientation
+        ori = sfm.run_optimize_cameras(root, cfg, step_timeout=step_timeout).orientation
         if not ori or not ori.calibrations or {p.image for p in ori.poses} != set(gps):
             raise ValueError(f"Incomplete native orientation in {cfg.out_ori}")
         return ori

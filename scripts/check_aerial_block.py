@@ -81,7 +81,7 @@ def main():
         raise SystemExit(f"Missing {len(manifest['missing'])} of 444 photos. No reconstruction attempted.")
     root = args.reconstruct.resolve()
     gps = aerial.prepare(args.data, root, frames=range(2, 446), link_images=args.link_images)
-    free, constrained, _ = aerial.reconstruct(root, gps)
+    free, constrained, _ = aerial.reconstruct(root, gps, step_timeout=3600)
     results = {}
     for ori in (free, constrained):
         points = {}

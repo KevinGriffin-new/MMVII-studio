@@ -339,6 +339,7 @@ def _run_steps(
     exe: str | None = None,
     cancel: threading.Event | None = None,
     on_log: Callable[[str], None] | None = None,
+    step_timeout: float = 600,
 ) -> PipelineResult:
     project_dir = Path(project_dir).resolve()
     result = PipelineResult(final_ori_name=final_ori_name)
@@ -350,7 +351,7 @@ def _run_steps(
             on_log(f"\n=== [{i}/{total}] {step.label}: MMVII {' '.join(step.args)} ===\n")
         job_dir = mmvii.new_job_dir(project_dir, step.stage)
         jr = mmvii.run_job(step.args, cwd=project_dir, exe=exe, cancel=cancel,
-                           on_log=on_log, job_dir=job_dir)
+                           on_log=on_log, job_dir=job_dir, timeout=step_timeout)
         result.steps.append((step, jr))
 
     ori_dir = project_dir / "MMVII-PhgrProj" / "Ori" / final_ori_name
@@ -369,13 +370,15 @@ def run_align_pipeline(
     exe: str | None = None,
     cancel: threading.Event | None = None,
     on_log: Callable[[str], None] | None = None,
+    step_timeout: float = 600,
 ) -> PipelineResult:
     """Execute the full native MMVII alignment sequence step-by-step via ``mmvii.run_job``."""
     steps = build_align_steps(cfg)
     final_ori = (cfg.abs_ori_out or f"{cfg.ori_out}_GCP") if (
         cfg.run_gcp_abs_ori and cfg.gcp2d_dir and cfg.gcp3d_dir
     ) else cfg.ori_out
-    return _run_steps(project_dir, steps, final_ori, exe=exe, cancel=cancel, on_log=on_log)
+    return _run_steps(project_dir, steps, final_ori, exe=exe, cancel=cancel, on_log=on_log,
+                      step_timeout=step_timeout)
 
 
 def run_optimize_cameras(
@@ -385,7 +388,9 @@ def run_optimize_cameras(
     exe: str | None = None,
     cancel: threading.Event | None = None,
     on_log: Callable[[str], None] | None = None,
+    step_timeout: float = 600,
 ) -> PipelineResult:
     """Execute ``MMVII OriBundleAdj`` (and optional RTL setup) via ``mmvii.run_job``."""
     steps = build_optimize_steps(cfg)
-    return _run_steps(project_dir, steps, cfg.out_ori, exe=exe, cancel=cancel, on_log=on_log)
+    return _run_steps(project_dir, steps, cfg.out_ori, exe=exe, cancel=cancel, on_log=on_log,
+                      step_timeout=step_timeout)

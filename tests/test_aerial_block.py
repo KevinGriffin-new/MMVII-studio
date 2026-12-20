@@ -61,3 +61,14 @@ def test_native_disparity_uses_principal_point_offset(monkeypatch, tmp_path):
     xyz = native_points(tmp_path, frame, np.zeros(3))
     assert len(xyz) > 1000
     assert np.median(xyz[:, 2]) == pytest.approx(160., abs=0.5)
+
+
+def test_native_timeout_is_per_step_and_opt_in(tmp_path, monkeypatch):
+    from mmvii_studio import mmvii, mmvii_sfm as sfm
+
+    timeouts = []
+    monkeypatch.setattr(mmvii, "run_job", lambda args, **kw: timeouts.append(kw["timeout"]))
+    sfm.run_align_pipeline(tmp_path, sfm.AlignConfig(), step_timeout=3600)
+    assert timeouts == [3600] * 5
+    sfm.run_optimize_cameras(tmp_path, sfm.OptimizeConfig())
+    assert timeouts[-1] == 600

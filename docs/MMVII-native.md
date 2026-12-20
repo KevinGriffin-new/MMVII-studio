@@ -209,7 +209,7 @@ camera names and pinned image observations from the archives, never adjusted pos
 
 `project/block-check.json` records checkpoint residuals (transformed minus survey,
 metres) and horizontal and height RMSE over the four withheld points. The full run
-stops after sparse validation. The 32-photo stereo pairing and map checks are specific
+allows up to one hour per native command and stops after sparse validation. The 32-photo stereo pairing and map checks are specific
 to their original flight strips.
 
 ### Resource measurements and stereo comparison
