@@ -199,6 +199,9 @@ def build_align_steps(cfg: AlignConfig) -> list[PipelineStep]:
     minimum = cfg.min_pair_points
     if minimum is not None and (type(minimum) is not int or not 1 <= minimum <= 2147483647):
         raise ValueError("min_pair_points must be a positive 32-bit integer")
+    # Selection also constructs the triplet graph. Excluding a pair only at
+    # estimation would leave triplets referencing a missing orientation file.
+    select_options = () if minimum is None else (f"NbMinTieP={minimum}",)
     pair_options = () if minimum is None else (f"NbMinHom={minimum}",)
     tiep_arg = f"InMulTieP={cfg.tiep_dir}"
     steps: list[PipelineStep] = []
@@ -211,7 +214,7 @@ def build_align_steps(cfg: AlignConfig) -> list[PipelineStep]:
     steps.append(PipelineStep(
         stage="ori-select-pairs",
         label="Select overlapping image pairs",
-        args=("OriPoseSelecAllPAir", cfg.image_pattern, cfg.rel_out, tiep_arg),
+        args=("OriPoseSelecAllPAir", cfg.image_pattern, cfg.rel_out, tiep_arg, *select_options),
     ))
     steps.append(PipelineStep(
         stage="ori-rel-pairs",

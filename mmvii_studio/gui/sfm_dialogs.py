@@ -188,7 +188,7 @@ class NativeAlignDialog(QDialog):
         self.min_pair_points.setRange(0, 2147483647)
         self.min_pair_points.setSpecialValueText("MMVII default")
         self.min_pair_points.setToolTip(
-            "NbMinHom skips pairs with fewer shared points. Raising it can disconnect images. "
+            "Skip pairs below this limit during selection and orientation. Raising it can disconnect images. "
             "Return to zero to use the installed MMVII default.")
         self.ori_edit = QLineEdit("InitGlob")
 
