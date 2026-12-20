@@ -8,11 +8,12 @@ Supports:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QGraphicsItem, QGraphicsLineItem,
                                QGraphicsPixmapItem, QGraphicsScene, QGraphicsSimpleTextItem,
@@ -37,14 +38,14 @@ class MarkerOverlay:
         return self.pinned if self.pinned is not None else self.projected
 
 
-def _load_pixmap(path: Path, stretch: bool = True) -> tuple[QPixmap, int, int]:
-    """Load an image (including 16-bit MicaSense/DJI TIFFs) into a QPixmap."""
+def _decode_image(path: Path, stretch: bool = True) -> QImage:
+    """Load an image (including 16-bit MicaSense/DJI TIFFs) into an owned, thread-safe QImage."""
     if not path.is_file():
-        return QPixmap(), 0, 0
+        return QImage()
     if path.suffix.lower() not in (".tif", ".tiff"):
         img = QImage(str(path))
         if not img.isNull():
-            return QPixmap.fromImage(img), img.width(), img.height()
+            return img
     # TIFF or PIL fallback (handles 16-bit single-band and multi-band imagery)
     try:
         if path.suffix.lower() in (".tif", ".tiff"):
@@ -66,7 +67,7 @@ def _load_pixmap(path: Path, stretch: bool = True) -> tuple[QPixmap, int, int]:
                 arr8 = arr
             h, w = arr8.shape
             qimg = QImage(arr8.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
-            return QPixmap.fromImage(qimg), w, h
+            return qimg
         rgb = np.ascontiguousarray(arr[:, :, :3])
         if rgb.dtype != np.uint8:
             lo = float(np.percentile(rgb, 1)) if stretch else float(rgb.min())
@@ -75,9 +76,32 @@ def _load_pixmap(path: Path, stretch: bool = True) -> tuple[QPixmap, int, int]:
             rgb = np.clip((rgb.astype(np.float32) - lo) / span * 255.0, 0, 255).astype(np.uint8)
         h, w, _ = rgb.shape
         qimg = QImage(rgb.tobytes(), w, h, 3 * w, QImage.Format.Format_RGB888).copy()
-        return QPixmap.fromImage(qimg), w, h
+        return qimg
     except Exception:
-        return QPixmap(), 0, 0
+        return QImage()
+
+
+def _image_key(path, stretch):
+    try:
+        stat = path.stat()
+        return path, stretch, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return path, stretch, None, None
+
+
+class _Decoded(QObject):
+    ready = Signal(object, QImage)
+
+
+class _Decode(QRunnable):
+    def __init__(self, key):
+        super().__init__()
+        self.key = key
+        self.result = _Decoded()
+
+    def run(self):
+        image = _decode_image(*self.key[:2])
+        self.result.ready.emit(self.key, image)
 
 
 class _PhotoCanvas(QGraphicsView):
@@ -223,6 +247,12 @@ class PhotoView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._cache = OrderedDict()
+        self._running = set()
+        self._wanted = None
+        self._queue = []
+        self._neighbors = ()
+        self._focus_pending = False
         self.image_path: str | None = None
         self.image_full: Path | None = None
         self._overlays: list[MarkerOverlay] = []
@@ -306,36 +336,91 @@ class PhotoView(QWidget):
         self.marker_combo.blockSignals(False)
         self._redraw_overlays()
 
+    def reset_photos(self):
+        self._cache.clear()
+        self._queue.clear()
+        self._neighbors = ()
+        self._wanted = self.image_path = self.image_full = None
+        self._overlays = []
+        self.canvas.set_pixmap(QPixmap(), 0, 0)
+        self.title_label.setText("No photo open")
+
     def set_photo(self, rel_path: str, full_path: Path, overlays: list[MarkerOverlay],
-                  *, focus_marker: str | None = None):
-        same_img = (self.image_path == rel_path and self.image_full == full_path)
+                  *, focus_marker: str | None = None, neighbors=()):
         self.image_path = rel_path
         self.image_full = Path(full_path)
+        self._neighbors = tuple(neighbors)[:2]
         self._overlays = list(overlays)
-        if not same_img:
-            self._reload_image(fit=True)
-        else:
-            self._redraw_overlays()
         if focus_marker:
             idx = self.marker_combo.findText(focus_marker)
             if idx >= 0:
                 self.marker_combo.setCurrentIndex(idx)
-            self.zoom_to_active_marker()
+        self._focus_pending = bool(focus_marker)
+        self._reload_image()
 
     def update_overlays(self, overlays: list[MarkerOverlay]):
         self._overlays = list(overlays)
         self._redraw_overlays()
 
-    def _reload_image(self, fit: bool = False):
+    def _reload_image(self):
         if self.image_full is None:
             return
-        pm, w, h = _load_pixmap(self.image_full, stretch=self.cb_stretch.isChecked())
-        self.canvas.set_pixmap(pm, w, h, fit=fit)
+        stretch = self.cb_stretch.isChecked()
+        key = _image_key(self.image_full, stretch)
+        if key != self._wanted:
+            self._fit_pending = self._wanted is None or key[0] != self._wanted[0]
+            self._wanted = key
+        self._queue = list(dict.fromkeys([key, *(_image_key(p, stretch) for p in self._neighbors)]))
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            self._display(self._cache[key])
+        else:
+            # Never accept a pin against the previous frame during a cache miss.
+            self.canvas.set_pixmap(QPixmap(), 0, 0)
+            self.title_label.setText(f"Loading {self.image_full.name}…")
+        self._schedule()
+
+    def _schedule(self):
+        # Keep the latest navigation request only, with at most two decodes in flight.
+        while self._queue and len(self._running) < 2:
+            key = self._queue.pop(0)
+            if key in self._cache or key in self._running:
+                continue
+            job = _Decode(key)
+            job.result.ready.connect(self._decoded, Qt.ConnectionType.QueuedConnection)
+            self._running.add(key)
+            QThreadPool.globalInstance().start(job)
+
+    @Slot(object, QImage)
+    def _decoded(self, key, image):
+        self._running.discard(key)
+        if self._wanted is not None and (key == self._wanted or
+                (key[0] in self._neighbors and key[1] == self._wanted[1])):
+            if key != _image_key(*key[:2]):
+                if key == self._wanted:
+                    self._reload_image()
+            else:
+                pm = QPixmap.fromImage(image)
+                if not pm.isNull():
+                    self._cache[key] = pm
+                    while len(self._cache) > 4:
+                        self._cache.popitem(last=False)
+                if key == self._wanted:
+                    self._display(pm)
+        self._schedule()
+
+    def _display(self, pm):
+        w, h = pm.width(), pm.height()
+        self.canvas.set_pixmap(pm, w, h, fit=self._fit_pending)
+        self._fit_pending = False
         if pm.isNull():
             self.title_label.setText(f"Cannot load image: {self.image_full}")
         else:
-            self.title_label.setText(f"{Path(self.image_path or '').name}  ({w} × {h} px) — {self.image_full}")
+            self.title_label.setText(f"{self.image_full.name}  ({w} × {h} px) — {self.image_full}")
         self._redraw_overlays()
+        if self._focus_pending:
+            self.zoom_to_active_marker()
+            self._focus_pending = False
 
     def _redraw_overlays(self):
         self.canvas.draw_overlays(

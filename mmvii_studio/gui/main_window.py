@@ -68,7 +68,6 @@ from .wizard_dialog import ImportWorkflowWizardDialog
 from .workspace_dock import WorkspacePane
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
-CLOUD_POINTS = 1_500_000  # points of a dense cloud drawn in the 3D view
 
 
 def _fmt(v, nd=3):
@@ -172,7 +171,7 @@ class MainWindow(QMainWindow):
         self._last_volumes: list[tuple[str, shapesmod.VolumeReport]] = []
         self._last_profiles: list[tuple[str, shapesmod.ElevationProfile]] = []
         self.ms_products: ms.ProductsResult | None = None
-        self._cloud_cache: tuple | None = None  # (path, mtime, PointCloud)
+        self._cloud_cache: tuple | None = None  # (path, mtime, budget, PointCloud)
         self.ms_result: ms.AlignResult | None = None
         self.ms_comparison: cmpmod.Comparison | None = None
         self.ms_worker: AlignWorker | None = None
@@ -538,6 +537,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open project", f"{root} is not a folder.")
             return
         self.project = Project.open(root)
+        self.photo_view.reset_photos()
+        self.scene_view.set_region(None)
         self.mmvii_ori = None
         self._studio_cloud_path = None
         self._studio_mesh_path = None
@@ -2153,7 +2154,12 @@ class MainWindow(QMainWindow):
             return
         full = Path(rel_path) if Path(rel_path).is_absolute() else self.project.root / rel_path
         overlays = self._overlays_for_photo(rel_path)
-        self.photo_view.set_photo(rel_path, full, overlays, focus_marker=focus_marker)
+        paths = self.photos_pane.visible_paths()
+        neighbors = []
+        if len(paths) > 1 and rel_path in paths:
+            i = paths.index(rel_path)
+            neighbors = [self.project.root / paths[(i + step) % len(paths)] for step in (1, -1)]
+        self.photo_view.set_photo(rel_path, full, overlays, focus_marker=focus_marker, neighbors=neighbors)
         self.tabs.setCurrentWidget(self.photo_view)
         self.select_image(rel_path)
 
@@ -2309,6 +2315,7 @@ class MainWindow(QMainWindow):
             if first_cal is not None:
                 mmvii_size = (first_cal.width, first_cal.height, first_cal.f)
             note += (" " if note else "") + f"MMVII orientation '{self.mmvii_ori.name}': {len(mmvii_aligned)} poses."
+        self.scene_view.cloud_loader = None
         cloud, cloud_obj = None, None
         if self._studio_cloud_path is not None and self._studio_cloud_path.is_file():
             cloud, cloud_obj, cloud_note = self._load_ply_cloud(self._studio_cloud_path, [])
@@ -2333,18 +2340,19 @@ class MainWindow(QMainWindow):
                                  cloud_obj=cloud_obj, mesh_data=mesh_data)
 
     def _load_ply_cloud(self, path: Path, bands: list[str]):
-        """((xyz, rgb), PointCloud, note) for a PLY file, cached by (path, mtime)."""
-        key = (path, path.stat().st_mtime)
-        if self._cloud_cache is None or self._cloud_cache[:2] != key:
-            try:
-                self._cloud_cache = (*key, geodata.read_ply(path, CLOUD_POINTS))
-            except (OSError, ValueError) as e:
-                self.append_log(f"Cannot read {path}: {e}")
-                return None, None, ""
-        pc = self._cloud_cache[2]
+        """((xyz, rgb), PointCloud, note) for a PLY file, cached by path, mtime and display budget."""
+        limit = self.scene_view.budget.currentData()
+        try:
+            key = (path, path.stat().st_mtime_ns, limit)
+            if self._cloud_cache is None or self._cloud_cache[:3] != key:
+                self._cloud_cache = (*key, geodata.read_ply(path, limit))
+        except (OSError, ValueError, MemoryError) as e:
+            self.append_log(f"Cannot read {path}: {e}")
+            return None, None, ""
+        self.scene_view.cloud_loader = lambda: self._load_ply_cloud(path, bands)
+        pc = self._cloud_cache[3]
         rgb, how = geodata.cloud_colours(pc, bands)
-        shown = f"{len(pc.xyz):,} of {pc.total:,}" if len(pc.xyz) < pc.total else f"{pc.total:,}"
-        return (pc.xyz, rgb), pc, f"Dense cloud ({path.name}): {shown} points, {how}."
+        return (pc.xyz, rgb), pc, f"Dense cloud ({path.name}): {pc.total:,} points, {how}."
 
     def _load_cloud(self, prods: ms.ProductsResult):
         """((xyz, rgb), PointCloud, note) of a subsample of Metashape's dense cloud."""
