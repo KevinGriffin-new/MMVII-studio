@@ -21,6 +21,7 @@ from .. import env_discovery
 from .. import gcp as gcpmod
 from .. import geodata
 from .. import lens as lensmod
+from ..local_frame import LocalFrame
 from .. import markers
 from .. import mesh as meshmod
 from .. import metashape as ms
@@ -42,6 +43,7 @@ from .console_dock import PythonConsoleDock
 from .crs_widget import CRSEdit
 from .dense_dem_dialogs import (BuildContoursDialog, BuildDemDialog,
                                 BuildDenseCloudDialog, ClassifyGroundDialog)
+from .frame_dialog import FrameDialog
 from .gcp_dialog import GCPImportDialog
 from .jobs_dock import JobsPane
 from .lens_view import LensView
@@ -136,6 +138,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.map_view = MapView()
         self.map_view.imageClicked.connect(self.select_image)
+        self.local_frame = None
+        self.frame_dialog = None
         self.scene_view = SceneView()
         self.lens_view = LensView()
         self.tabs.addTab(self.map_view, "Map")
@@ -334,6 +338,12 @@ class MainWindow(QMainWindow):
 
         # 5. Model
         m = self.menuBar().addMenu("&Model")
+        self.act_frame = self._action(m, "Define local &frame…", self.define_frame)
+        self.act_use_frame = m.addAction("Show local coordinates")
+        self.act_use_frame.setCheckable(True)
+        self.act_use_frame.toggled.connect(self._toggle_frame)
+        self.act_export_frame = self._action(m, "Export cloud in local frame…", self.export_frame)
+        m.addSeparator()
         show_menu = m.addMenu("Show/Hide &Items")
         for name, cb in self.scene_view.boxes.items():
             a = QAction(name, self)
@@ -492,6 +502,9 @@ class MainWindow(QMainWindow):
                   self.act_classify_ground, self.act_contours,
                   self.act_shapes, self.act_batch_process, self.act_generate_report):
             a.setEnabled(has and not native)
+        self.act_frame.setEnabled(has and not native)
+        self.act_use_frame.setEnabled(has and self.local_frame is not None)
+        self.act_export_frame.setEnabled(has and self.local_frame is not None and not native)
         self.act_run_script.setEnabled(not native)
         self.act_raw.setEnabled(has and not native and any(im.is_raw for im in self.project.images))
         self.act_braw.setEnabled(has and not native)
@@ -536,7 +549,18 @@ class MainWindow(QMainWindow):
         if not root.is_dir():
             QMessageBox.warning(self, "Open project", f"{root} is not a folder.")
             return
+        if self.frame_dialog is not None:
+            self.frame_dialog.reject()
         self.project = Project.open(root)
+        try:
+            self.local_frame = LocalFrame.load(root)
+        except (ValueError, TypeError, OSError, OverflowError) as error:
+            self.local_frame = None
+            self.append_log(f"Ignoring invalid local frame: {error}")
+        self.scene_view.frame = self.local_frame
+        self.act_use_frame.blockSignals(True)
+        self.act_use_frame.setChecked(self.local_frame is not None)
+        self.act_use_frame.blockSignals(False)
         self.photo_view.reset_photos()
         self.scene_view.set_region(None)
         self.mmvii_ori = None
@@ -561,6 +585,52 @@ class MainWindow(QMainWindow):
             self.scan_images()
         else:
             self.refresh_all()
+
+    def define_frame(self):
+        if self.project is None:
+            return
+        self.tabs.setCurrentWidget(self.scene_view)
+        if self.frame_dialog is None:
+            dlg = FrameDialog(self.scene_view, self.project.root, self.local_frame, self)
+            dlg.applied.connect(self._apply_frame)
+            dlg.finished.connect(lambda _: setattr(self, "frame_dialog", None))
+            self.frame_dialog = dlg
+        self.frame_dialog.show()
+        self.frame_dialog.raise_()
+
+    def _apply_frame(self, frame):
+        self.local_frame = frame
+        self._update_actions()
+        if self.act_use_frame.isChecked():
+            self._toggle_frame(True)
+        else:
+            self.act_use_frame.setChecked(True)
+
+    def _toggle_frame(self, enabled):
+        view = self.scene_view
+        view.frame = self.local_frame if enabled else None
+        if view._pending:
+            view.set_data(*view._pending[0], **view._pending[1])
+
+    def export_frame(self):
+        if not self.project or not self.local_frame:
+            return
+        src = self._default_cloud_ply()
+        if src is None:
+            filename, _ = QFileDialog.getOpenFileName(self, "Source point cloud in the original frame",
+                                                      str(self.project.root), "Point cloud (*.ply)")
+            if not filename:
+                return
+            src = Path(filename)
+        filename, _ = QFileDialog.getSaveFileName(
+            self, f"Export {src.name} · {self.local_frame.units}",
+            str(src.with_name(f"{src.stem}_local.ply")), "Point cloud (*.ply)")
+        if filename:
+            try:
+                self.local_frame.export_cloud(src, Path(filename))
+                self.append_log(f"Exported full local cloud ({self.local_frame.units}) to {filename}")
+            except (ValueError, OSError, MemoryError) as error:
+                QMessageBox.warning(self, "Local cloud export", str(error))
 
     def choose_crs(self):
         p = self.project
@@ -1609,6 +1679,8 @@ class MainWindow(QMainWindow):
             self.append_log("Cancelling MMVII; close again after the job has stopped.")
             event.ignore()
             return
+        if self.frame_dialog is not None:
+            self.frame_dialog.reject()
         super().closeEvent(event)
 
     # ---------------- Metashape reference ----------------

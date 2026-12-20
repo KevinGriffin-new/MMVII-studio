@@ -5,6 +5,30 @@ E. Saczuk, *Processing Multi-spectral Imagery with Agisoft MetaShape Pro* (BCIT)
 doing the photogrammetry. Studio runs the `MMVII` binary and displays what it writes in
 `MMVII-PhgrProj/`.
 
+## Local frames for a turntable or walk-around model
+
+After alignment, use **Model ▸ Define local frame…**. The Import Wizard includes this step
+for walk-around, turntable and metrology projects. No geoid or GPS is required.
+
+1. Enter source XYZ, select a control or target, or choose **Pick** and right-click a cloud point
+   or mesh vertex. For precise picking, select **Full** in the 3D toolbar.
+2. Pick the origin, then a point along positive X. On a park bench these could be the two
+   ends of the front edge of the seat. On a turntable use the spindle centre and a rim point.
+3. Pick a third point on the positive Y side of the XY plane. On the bench pick a point
+   towards the back of the seat. Check the up direction before saving.
+4. Enter the measured distance from the origin to the X point in metres if known.
+   Leaving it blank retains the original units. Verify a second distance independently.
+
+**Show local coordinates** toggles the view. Studio reloads the saved definition from
+`Studio-LocalFrame.json` when opening the project. Recheck the definition if a new
+alignment changes the source coordinates. Camera poses, source files, the clipping box,
+the project CRS and downstream DEM processing retain their original coordinate system.
+
+**Model ▸ Export cloud in local frame…** writes a separate binary PLY with all vertices,
+even in Fast display mode. Use a point cloud in the same source frame. This is a point
+export, so mesh faces and textures are excluded. Record the scale with the file since PLY
+does not encode a project CRS.
+
 ## Phase 1 (this version)
 
 | Book step | Studio |

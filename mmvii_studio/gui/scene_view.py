@@ -163,6 +163,7 @@ class SceneView(QWidget):
         self._mmvii_size = None
         self._depth = 1.0
         self._origin = np.zeros(3)
+        self.frame = None
 
     def ensure_plotter(self):
         if self.plotter is not None:
@@ -177,6 +178,24 @@ class SceneView(QWidget):
         if self._pending:
             self.set_data(*self._pending[0], **self._pending[1])
 
+    def display_xyz(self, xyz):
+        return self.frame.local(xyz) if self.frame else np.asarray(xyz, dtype=float) - self._origin
+
+    def source_xyz(self, xyz):
+        return self.frame.source(xyz) if self.frame else np.asarray(xyz, dtype=float) + self._origin
+
+    def _display_camera(self, cam):
+        rotation = cam.rot
+        if self.frame and rotation is not None:
+            rotation = self.frame.axes @ rotation
+        return SceneCamera(cam.path, tuple(self.display_xyz(cam.xyz)), rotation)
+
+    def _region_mesh(self, region):
+        # Rotate the existing eight corners, keeping the source clipping box intact.
+        wire = region_wireframe(region, np.zeros(3))
+        wire.points = self.display_xyz(wire.points)
+        return wire
+
     def current_region(self) -> densemod.RegionBox | None:
         return self._region
 
@@ -190,7 +209,7 @@ class SceneView(QWidget):
             self.plotter.remove_actor(a, render=False)
         self._actors["Region box"].clear()
         if region is not None:
-            mesh = region_wireframe(region, self._origin)
+            mesh = self._region_mesh(region)
             self._add("Region box", self.plotter.add_mesh(mesh, color=REGION_COLOR, line_width=2.0, reset_camera=False))
             self._toggle("Region box", self.boxes["Region box"].isChecked(), render=True)
         else:
@@ -255,11 +274,11 @@ class SceneView(QWidget):
         if limit and len(xyz) > limit:
             idx = np.sort(np.random.default_rng(0).choice(len(xyz), limit, replace=False))
         props = {k: v[idx] for k, v in pc.props.items()} if pc is not None else {}
-        self._display_pc = geodata.PointCloud(xyz[idx], props, total)
+        self._display_pc = geodata.PointCloud(self.display_xyz(xyz[idx]), props, total)
         self._display_rgb = None if rgb is None else np.asarray(rgb)[idx]
         self.count_label.setText(f"{len(self._display_pc.xyz):,} / {total:,}")
         self.boxes["Dense cloud"].setText(f"Dense cloud ({total:,})")
-        poly = pv.PolyData(self._display_pc.xyz - self._origin)
+        poly = pv.PolyData(self._display_pc.xyz)
         poly.point_data["RGB"] = self._colors()
         self._cloud_poly = poly
         self._add("Dense cloud", self.plotter.add_mesh(
@@ -290,7 +309,7 @@ class SceneView(QWidget):
         elif self._region is None and mesh_data is not None and mesh_data.n_vertices:
             self._region = densemod.RegionBox.from_points(mesh_data.vertices, pad_frac=0.03)
 
-        self.note.setText(note)
+        self.note.setText((f"Local frame · {self.frame.units}. " if self.frame else "") + note)
         self._pending = (
             (cams, gcps, note),
             {"aligned": aligned, "image_size": image_size, "targets": targets, "cloud": cloud,
@@ -316,15 +335,14 @@ class SceneView(QWidget):
         self._origin = (np.array(allxyz, dtype=float).mean(axis=0) if allxyz else
                         cloud[0].mean(axis=0) if cloud is not None and len(cloud[0]) else
                         mesh_data.vertices.mean(axis=0) if mesh_data is not None and mesh_data.n_vertices else np.zeros(3))
-        o = self._origin
         self._gps = {c[4]: c for c in cams}
-        self._cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in aligned}
-        self._mmvii_cams = {a.path: SceneCamera(a.path, tuple(np.asarray(a.xyz) - o), a.rot) for a in mmvii_aligned}
+        self._cams = {a.path: self._display_camera(a) for a in aligned}
+        self._mmvii_cams = {a.path: self._display_camera(a) for a in mmvii_aligned}
         self._size = image_size
         self._mmvii_size = mmvii_size or image_size
 
         for band in sorted({c[0] for c in cams}, key=band_sort_key):
-            xyz = np.array([c[1:4] for c in cams if c[0] == band], dtype=float) - o
+            xyz = self.display_xyz([c[1:4] for c in cams if c[0] == band])
             self._add("GPS positions", p.add_points(xyz, color=BAND_COLORS.get(band, "#555555"), point_size=8,
                                                     render_points_as_spheres=True, label=f"GPS {band}"))
         if aligned:
@@ -352,7 +370,7 @@ class SceneView(QWidget):
         if mesh_data is not None and mesh_data.n_faces > 0:
             import pyvista as pv
             tri = np.hstack([np.full((mesh_data.n_faces, 1), 3, dtype=np.int32), mesh_data.faces]).ravel()
-            poly = pv.PolyData(mesh_data.vertices - o, tri)
+            poly = pv.PolyData(self.display_xyz(mesh_data.vertices), tri)
             tex = None
             if mesh_data.uvs is not None and mesh_data.texture_path is not None and mesh_data.texture_path.is_file():
                 try:
@@ -366,11 +384,11 @@ class SceneView(QWidget):
                 self._add("Mesh", p.add_mesh(poly, color="#c8d0d8", show_edges=False, smooth_shading=True))
         if self._region is not None:
             self._add("Region box", p.add_mesh(
-                region_wireframe(self._region, o), color=REGION_COLOR, line_width=2.0,
+                self._region_mesh(self._region), color=REGION_COLOR, line_width=2.0,
             ))
         for layer, pts, color, size in (("Coded targets", targets, TARGET_COLOR, 12), ("GCPs", gcps, GCP_COLOR, 14)):
             if pts:
-                xyz = np.array([g[1:] for g in pts], dtype=float) - o
+                xyz = self.display_xyz([g[1:] for g in pts])
                 self._add(layer, p.add_points(xyz, color=color, point_size=size,
                                               render_points_as_spheres=True, label=layer))
                 self._add(layer, p.add_point_labels(xyz, [g[0] for g in pts], font_size=10, point_size=1,
@@ -378,7 +396,11 @@ class SceneView(QWidget):
         if allxyz or cloud is not None or (mesh_data is not None and mesh_data.n_faces > 0):
             if allxyz:
                 p.add_legend(bcolor=None, face="circle")
-            p.show_grid(xtitle="X - x0", ytitle="Y - y0", ztitle="Z - z0")
+            if self.frame:
+                unit = "m" if self.frame.distance_m is not None else "source units"
+                p.show_grid(xtitle=f"X ({unit})", ytitle=f"Y ({unit})", ztitle=f"Z ({unit})")
+            else:
+                p.show_grid(xtitle="X - x0", ytitle="Y - y0", ztitle="Z - z0")
         for name, cb in self.boxes.items():
             self._toggle(name, cb.isChecked(), render=False)
         self.select(self._selected, render=False)
@@ -422,7 +444,7 @@ class SceneView(QWidget):
                 self._highlight = p.add_points(np.array([mcam.xyz]), color=SELECTED_COLOR, point_size=14,
                                                render_points_as_spheres=True, reset_camera=False)
         elif path in self._gps and self.boxes["GPS positions"].isChecked():
-            xyz = np.array([self._gps[path][1:4]], dtype=float) - self._origin
+            xyz = self.display_xyz([self._gps[path][1:4]])
             self._highlight = p.add_points(xyz, color=SELECTED_COLOR, point_size=14,
                                            render_points_as_spheres=True, reset_camera=False)
         if render:
