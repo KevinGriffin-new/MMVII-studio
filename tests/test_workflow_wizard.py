@@ -119,12 +119,12 @@ def test_wizard_override_apply_cli_and_mcp(tmp_path: Path, capsys):
     assert rc_txt == 0
     out_txt = capsys.readouterr().out
     assert "MMVII Studio Import Wizard" in out_txt
-    assert "close_range_metrology" in out_txt
+    assert "local_object" in out_txt
 
     rc_json = studio_main.main(["--wizard", str(proj_dir), "--json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["workflow_id"] == "close_range_metrology"
+    assert payload["workflow_id"] == "local_object"
     assert payload["recommended_crs"] == LOCAL_CRS_TOKEN
 
     # MCP suggest_workflow with workflow_override + apply_setup
@@ -166,6 +166,10 @@ def test_wizard_dialog_headless(tmp_path: Path):
     assert rec is not None
     assert rec.workflow_id == "turntable_masks"
     assert dlg.steps_list.count() >= 3
+    assert "arbitrary units" in dlg.summary_lbl.text()
+    dlg.workflow_combo.setCurrentIndex(dlg.workflow_combo.findData("local_object"))
+    assert dlg.recommendation().workflow_id == "local_object"
+    assert "park bench" in dlg.summary_lbl.text()
 
     # User overrides workflow to building_facade -> steps & recommendation update live
     idx = dlg.workflow_combo.findData("building_facade")
@@ -174,3 +178,47 @@ def test_wizard_dialog_headless(tmp_path: Path):
     rec2 = dlg.recommendation()
     assert rec2 is not None and rec2.workflow_id == "building_facade"
     dlg.close()
+
+
+def test_walkaround_phone_gps_does_not_imply_flight_or_scale(tmp_path):
+    root = tmp_path / "bench"
+    root.mkdir()
+    images = [ImageInfo(path=f"{i}.jpg", width=600, height=800, make="Apple",
+                        model="iPhone", lon=-123., lat=49.) for i in range(15)]
+    Project(root=root, images=images).save()
+    rec = wizard.classify_project_folder(root)
+    assert rec.workflow_id == "local_object"
+    assert rec.confidence == "low"
+    assert rec.recommended_crs == LOCAL_CRS_TOKEN
+    assert "arbitrary units" in wizard.format_recommendation_text(rec)
+    assert wizard.apply_wizard_setup(root, rec).images[0].lon == -123.
+    assert wizard.build_recommendation_for_workflow("aerial_mapping", rec.scan).recommended_crs == "EPSG:32610"
+
+
+def test_turntable_with_phone_gps_and_no_blank_frame(tmp_path):
+    root = tmp_path / "record_player"
+    root.mkdir()
+    Project(root=root, images=[ImageInfo(path="a.jpg", lon=-123., lat=49.)]).save()
+    rec = wizard.classify_project_folder(root)
+    assert rec.workflow_id == "turntable_masks"
+    assert rec.recommended_crs == LOCAL_CRS_TOKEN
+    assert any("No blank frame" in n for n in rec.notes)
+
+
+@pytest.mark.parametrize("model,alt", [("Mavic 3", None), ("FC3170", 60.)])
+def test_flight_evidence_preserves_aerial_mapping(tmp_path, model, alt):
+    Project(root=tmp_path, images=[ImageInfo(path="a.jpg", model=model,
+            lon=-123., lat=49., rel_alt=alt)]).save()
+    rec = wizard.classify_project_folder(tmp_path)
+    assert rec.workflow_id == "aerial_mapping"
+    assert rec.recommended_crs == "EPSG:32610"
+
+
+@pytest.mark.parametrize("workflow", ["local_object", "turntable_masks", "close_range_metrology"])
+def test_preserve_control_frame_and_project_override(tmp_path, workflow):
+    scan = wizard.FolderScanSummary(str(tmp_path), gcp_crs="EPSG:26910", has_control_files=True)
+    rec = wizard.build_recommendation_for_workflow(workflow, scan)
+    assert rec.recommended_crs == "EPSG:26910"
+    assert "Verify" in rec.scale_guidance
+    scan.existing_crs = "EPSG:3005"
+    assert wizard.build_recommendation_for_workflow(workflow, scan).recommended_crs == "EPSG:3005"
