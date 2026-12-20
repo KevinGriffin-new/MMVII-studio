@@ -187,7 +187,7 @@ def package_wheelhouse(
         if not any(w.startswith(f"mmvii_studio-{ver}-") for w in wheel_files):
             raise RuntimeError(f"Expected mmvii_studio-{ver}-*.whl in {wheels_dir}, found: {wheel_files[:10]}")
 
-        for fname in ("LICENSE.md", "README.md"):
+        for fname in ("LICENSE.md", "THIRD_PARTY_LICENSES.txt", "README.md"):
             src = repo_root / fname
             if src.is_file():
                 shutil.copy2(src, pkg_root / fname)
