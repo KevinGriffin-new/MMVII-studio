@@ -21,19 +21,22 @@ FRAMES = (*range(49, 59), *range(78, 89), *range(116, 127))
 PATTERN = r".*\.JPG"
 
 
-def prepare(data, root):
+def prepare(data, root, *, frames=FRAMES, link_images=False):
     photos = [data / "Images" / f"2019_08_06_PUTI_SonyRX1_g201b20286_f001_{n:03d}.JPG"
-              for n in FRAMES]
+              for n in frames]
     for photo in photos:
         if not photo.is_file():
             raise FileNotFoundError(photo)
     root.mkdir(parents=True, exist_ok=False)
     for photo in photos:
-        shutil.copyfile(photo, root / photo.name)
+        if link_images:
+            (root / photo.name).symlink_to(photo.resolve())
+        else:
+            shutil.copyfile(photo, root / photo.name)
     meta = data / "Metadata"
     table = root / "Cameras_WGS84.txt"
     shutil.copyfile(meta / table.name, table)
-    rec = wizard.classify_project_folder(root)
+    rec = wizard.classify_project_folder(root, max_scan=len(photos))
     if (rec.workflow_id, rec.recommended_crs, rec.scan.reference_count) != (
             "aerial_mapping", "EPSG:32636", len(photos)):
         raise ValueError("Wizard failed to identify the WGS84 flight and UTM zone 36N")
@@ -100,7 +103,7 @@ def fit_frame(ori, gps):
     return LocalFrame((axes - fit.t) @ fit.R / fit.scale, 100), origin
 
 
-def observations(data, names):
+def pinned_tracks(data, names, labels_to_use):
     """Read only pinned image measurements and identifiers from the sample project."""
     chunk = next((data / "Metashape").glob("*.files/0"))
 
@@ -114,7 +117,7 @@ def observations(data, names):
     tracks = {}
     for marker in xml("0/frame.zip").findall(".//marker"):
         label = labels.get(marker.get("marker_id"))
-        if label not in ("7", "11"):
+        if not label or not label.isdecimal() or int(label) not in labels_to_use:
             continue
         obs = []
         for loc in marker.findall(".//location"):
@@ -122,6 +125,11 @@ def observations(data, names):
             if name in names and loc.get("pinned") == "true":
                 obs.append((name, float(loc.get("x")), float(loc.get("y"))))
         tracks[int(label)] = tiepoints.TiePointTrack(int(label), obs)
+    return tracks
+
+
+def observations(data, names):
+    tracks = pinned_tracks(data, names, (7, 11))
     if {i: len(t.obs) for i, t in tracks.items()} != {7: 7, 11: 4}:
         raise ValueError("Expected seven pinned observations of target 7 and four of target 11")
     return [tracks[7], tracks[11]]
