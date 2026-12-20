@@ -214,3 +214,59 @@ def test_rtklib_formula_and_pyproject_license():
         proc = subprocess.run(["ruby", "-c", str(rtk_rb)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
 
+
+def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    arm_dmg = dist / "MMVII-Studio-0.2.0-macos-arm64.dmg"
+    x64_dmg = dist / "MMVII-Studio-0.2.0-macos-x86_64.dmg"
+    arm_dmg.write_bytes(b"arm64-dmg-payload")
+    x64_dmg.write_bytes(b"x86_64-dmg-payload")
+    arm_sha = hb.sha256_file(arm_dmg)
+    x64_sha = hb.sha256_file(x64_dmg)
+
+    cask_out = tmp_path / "Casks" / "mmvii-studio.rb"
+    sums_out = tmp_path / "SHA256SUMS.txt"
+    rc = hb.main([
+        "--version", "0.2.0",
+        "--from-dist-dir", str(dist),
+        "--url-mode", "release",
+        "--cask-out", str(cask_out),
+        "--sha256sums-out", str(sums_out),
+    ])
+    assert rc == 0
+    cask_text = cask_out.read_text(encoding="utf-8")
+    assert 'arch arm: "arm64", intel: "x86_64"' in cask_text
+    assert f'sha256 arm:   "{arm_sha}",' in cask_text
+    assert f'       intel: "{x64_sha}"' in cask_text
+    assert 'MMVII-Studio-0.2.0-macos-#{arch}.dmg' in cask_text
+    assert "depends_on arch:" not in cask_text
+    if shutil.which("ruby"):
+        proc = subprocess.run(["ruby", "-c", str(cask_out)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    sums_text = sums_out.read_text(encoding="utf-8")
+    assert arm_sha in sums_text and x64_sha in sums_text
+
+    # Verify macOS 11 constraints, bundle builder script, and Intel build guide exist and are valid
+    constraints = ROOT / "packaging" / "macos" / "constraints-macos11.txt"
+    assert constraints.is_file()
+    ctext = constraints.read_text(encoding="utf-8")
+    assert "PySide6-Essentials>=6.5,<6.8" in ctext
+    assert "vtk<9.4" in ctext
+    assert "pyproj>=3.6,<3.8" in ctext
+
+    bundle_sh = ROOT / "scripts" / "build_macos_bundle.sh"
+    assert bundle_sh.is_file()
+    if shutil.which("bash"):
+        proc = subprocess.run(["bash", "-n", str(bundle_sh)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    guide = ROOT / "docs" / "BUILD-macos-intel.md"
+    assert guide.is_file()
+    gtext = guide.read_text(encoding="utf-8")
+    assert "constraints-macos11.txt" in gtext
+    assert "GDAL_ENABLE_DRIVER_JPEG=ON" in gtext
+    assert "build_macos_bundle.sh" in gtext
+
+

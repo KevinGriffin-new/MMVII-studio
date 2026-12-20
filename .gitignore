@@ -5,4 +5,4 @@ build/
 dist/
 logs/
 .briefcase/
-mmvii_studio/vendor/mmvii/
+mmvii_studio/vendor/

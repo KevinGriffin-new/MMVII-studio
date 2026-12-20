@@ -35,6 +35,9 @@ mmvii-studio-mcp = "mmvii_studio.mcp_server:main"
 [tool.setuptools.packages.find]
 include = ["mmvii_studio*"]
 
+[tool.setuptools.package-data]
+mmvii_studio = ["vendor/**/*"]
+
 # Windows installer (MSI) and other native packages: see "Installer" in README.md.
 [tool.briefcase]
 project_name = "mmvii-studio"

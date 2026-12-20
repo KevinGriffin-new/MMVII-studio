@@ -149,6 +149,8 @@ def package_wheelhouse(
     python_exe: str = sys.executable,
     no_deps: bool = False,
     no_build_isolation: bool = False,
+    constraints: Path | None = None,
+    prefer_binary: bool = False,
 ) -> tuple[Path, str]:
     """Build wheels for mmvii-studio (and runtime deps) and pack into a release tarball."""
     repo_root = Path(repo_root).resolve()
@@ -172,6 +174,10 @@ def package_wheelhouse(
             cmd.append("--no-deps")
         if no_build_isolation:
             cmd.append("--no-build-isolation")
+        if prefer_binary:
+            cmd.append("--prefer-binary")
+        if constraints is not None:
+            cmd.extend(["-c", str(Path(constraints).resolve())])
         cmd.append(target)
 
         print("Running:", " ".join(cmd), flush=True)
@@ -214,8 +220,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Package MMVII Studio offline wheelhouse tarball for Homebrew releases.")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "dist" / "homebrew", help="Output directory")
     ap.add_argument("--version", default=None, help="Release version (e.g. 0.1.0 or v0.1.0; defaults to pyproject.toml)")
-    ap.add_argument("--platform", default=None, help="Platform tag override (e.g. macos-arm64, linux-x86_64)")
+    ap.add_argument("--platform", default=None, help="Platform tag override (e.g. macos-arm64, macos-x86_64, linux-x86_64)")
     ap.add_argument("--extras", default="", help="Optional extras to include (e.g. raw)")
+    ap.add_argument("--constraints", type=Path, default=None, help="Optional pip constraints file (e.g. packaging/macos/constraints-macos11.txt)")
+    ap.add_argument("--prefer-binary", action="store_true", help="Prefer prebuilt wheels over source distributions")
     ap.add_argument("--no-deps", action="store_true", help="Build only mmvii-studio wheel (for offline unit tests)")
     args = ap.parse_args(argv)
 
@@ -224,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
         version=args.version,
         platform_tag=args.platform,
         extras=args.extras,
+        constraints=args.constraints,
+        prefer_binary=args.prefer_binary,
         no_deps=args.no_deps,
     )
     return 0
