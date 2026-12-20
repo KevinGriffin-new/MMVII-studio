@@ -162,6 +162,7 @@ def test_macos_signing_assets_and_release_workflow():
     sign_text = sign_sh.read_text(encoding="utf-8")
     assert "notarytool log" in sign_text
     assert "REQUIRE_SIGNING" in sign_text
+    assert "-fs HFS+" in sign_text
     if shutil.which("bash"):
         proc = subprocess.run(["bash", "-n", str(sign_sh)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
