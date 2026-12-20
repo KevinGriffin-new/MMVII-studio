@@ -91,7 +91,9 @@ def test_resolve_bundled_and_auto_discovered(tmp_path, monkeypatch):
 def test_cli_doctor_and_start_sh(tmp_path, capsys, monkeypatch):
     src_root = tmp_path / "my_mmvii"
     exe = _make_fake_mmvii_tree(src_root)
-    monkeypatch.delenv("MMVII_BIN", raising=False)
+    # CLI sets MMVII_BIN directly. Record even an absent key for teardown,
+    # otherwise later native tests discover this temporary fake executable.
+    monkeypatch.setenv("MMVII_BIN", "")
     rc = cli.main(["--mmvii", str(src_root), "--doctor"])
     assert rc == 0
     out = capsys.readouterr().out
