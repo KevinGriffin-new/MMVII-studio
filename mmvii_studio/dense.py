@@ -749,11 +749,11 @@ def build_dem_from_cloud(
     out_vals = np.where(np.isfinite(dem), dem, np.float32(geodata.DEM_NODATA)).astype(np.float32)
     tif_name = f"{slug}.tif"
     prev_name = f"{slug}_preview.tif"
-    geodata.write_geotiff(out_dir / tif_name, out_vals, extent, epsg, vert)
+    geodata.write_geotiff(out_dir / tif_name, out_vals, extent, epsg, vert, nodata=geodata.DEM_NODATA)
     step = max(1, int(math.ceil(max(rows, cols) / PREVIEW_SIZE)))
     pv = out_vals[::step, ::step]
     pv_ext = (left, left + pv.shape[1] * step * res, top - pv.shape[0] * step * res, top)
-    geodata.write_geotiff(out_dir / prev_name, pv, pv_ext, epsg, vert)
+    geodata.write_geotiff(out_dir / prev_name, pv, pv_ext, epsg, vert, nodata=geodata.DEM_NODATA)
 
     valid = dem[np.isfinite(dem)]
     product = {
