@@ -164,7 +164,7 @@ def read_window(path: Path, xmin: float, xmax: float, ymin: float, ymax: float,
 
 def write_geotiff(path: Path, data: np.ndarray, extent: tuple[float, float, float, float],
                   epsg: int | None = None, vertical_epsg: int | None = None, alpha: np.ndarray | None = None,
-                  geographic: bool = False, tile: int | None = 256):
+                  geographic: bool = False, tile: int | None = 256, nodata: float | None = None):
     """data: rows x cols x bands. Bands are written as Metashape does (extra samples after the
     first, RGB when there are 3 uint8 bands), then an unassociated alpha band where alpha is given."""
     import tifffile
@@ -188,6 +188,8 @@ def write_geotiff(path: Path, data: np.ndarray, extent: tuple[float, float, floa
     tags = [(_GEO_PIXEL_SCALE, 12, 3, ((right - left) / cols, (top - bottom) / rows, 0.0), False),
             (_GEO_TIEPOINT, 12, 6, (0, 0, 0, left, top, 0.0), False),
             (_GEO_KEYS, 3, len(keys), tuple(keys), False)]
+    if nodata is not None:
+        tags.append((42113, "s", 0, str(nodata), False))  # GDAL_NODATA
     nb = data.shape[2]
     extra = None
     if nb > (3 if rgb else 1):

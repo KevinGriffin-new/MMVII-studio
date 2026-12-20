@@ -147,3 +147,41 @@ difference. It is not a ground distance corrected for projection scale. Add the 
 origin to `local.ply` coordinates to recover grid coordinates. The PLY contains sparse points
 and two triangulated targets identified by the `target` property. The script reads it back
 before measuring. It leaves the input data untouched and refuses an existing output directory.
+
+### Continue through dense stereo, DSM and orthomosaic
+
+Run the following command with the original sample, the completed project from the previous
+step and a new output directory. OpenCV is required for this opt-in check. Studio's usual
+test suite runs without it.
+
+```sh
+python scripts/check_aerial_products.py /path/to/sample /path/to/new-project /path/to/products --max-error-m 0.5
+```
+
+Add `--verify-only` to recheck the exported files without rebuilding or changing them.
+The optional threshold applies to each absolute cloud and DSM height residual and each
+horizontal image displacement. The example value is a regression limit for this block.
+A failed threshold leaves the report available for inspection.
+
+The script transforms MMVII camera centres and rotations into the grid frame saved by the
+sparse check. OpenCV StereoSGBM matches 29 consecutive pairs within the three flight strips
+at quarter resolution. This is a sample-specific stereo workflow. Its 115–205 m depth
+range, Sony calibration model and nadir geometry should be revisited for other flights.
+It does not run MMVII DenseMatchEpipGen or require a MicMac v1 installation.
+
+- `dense.ply` contains the median-height RGB observation in each 0.5 m cell with at least
+  three stereo samples. Coordinates are double-precision UTM 36N with ellipsoidal heights.
+- `dsm.tif` uses the same grid, fills gaps for two neighbour passes and declares remaining
+  missing heights as GDAL nodata. This surface includes vegetation and buildings.
+- `Grid/Studio-Ortho/ortho_dsm.tif` has 0.0625 m pixels and transparent gaps.
+  `source_dsm.tif` identifies the source camera for each pixel. Zero indicates no coverage.
+- `products-check.json` records coverage over the rectangular extent and errors at
+  targets 7 and 11. Height differences use the median cloud height within 1 m and the
+  DSM cell containing each target. Positive values mean the reconstruction is higher.
+
+The image check uses a 25-pixel square template centred on a manually pinned image
+measurement in the nearest pinned view. It searches within 24 output pixels of the survey
+position and rejects missing coverage, low contrast, a correlation below 0.6 or a peak on
+the search boundary. Offsets are measured at pixel centres. This is a local check using
+the same imagery and withheld survey coordinates. Two points cannot certify the map,
+and the output pixel spacing is not an accuracy estimate.
