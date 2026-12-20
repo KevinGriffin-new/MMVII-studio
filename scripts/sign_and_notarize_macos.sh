@@ -194,6 +194,7 @@ echo "==> dmg: $OUT_DMG (volume: $VOL_NAME)"
 hdiutil create \
   -volname "$VOL_NAME" \
   -srcfolder "$DMG_STAGE" \
+  -fs HFS+ \
   -ov -format UDZO \
   "$OUT_DMG" >/dev/null
 
