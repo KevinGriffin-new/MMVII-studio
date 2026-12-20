@@ -222,3 +222,33 @@ def test_preserve_control_frame_and_project_override(tmp_path, workflow):
     assert "Verify" in rec.scale_guidance
     scan.existing_crs = "EPSG:3005"
     assert wizard.build_recommendation_for_workflow(workflow, scan).recommended_crs == "EPSG:3005"
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_geoscan_camera_table(tmp_path, sibling):
+    from mmvii_studio import camera_ref
+
+    root = tmp_path / "Images" if sibling else tmp_path
+    for name in ("a.JPG", "b.JPG"):
+        _save_rgb(root / name)
+    table = (tmp_path / "Metadata" if sibling else root) / "Cameras_WGS84.txt"
+    table.parent.mkdir(exist_ok=True)
+    header = ("# file\t WGS84_lat\t WGS84_lon\t WGS84_H\t roll\t pitch\t yaw\t time\t"
+              "Std Dev n (m)\tStd Dev e (m)\tStd Dev u (m)\tStd Dev Hz (m)\n")
+    row = "{}.JPG\t59.84\t31.46\t225\t1\t2\t-179\t12:00\t.01\t.02\t.03\t.04\n"
+    table.write_text(header + row.format("other") + row.format("a"))
+    assert wizard.classify_project_folder(root).workflow_id == "local_object"
+    table.write_text(header + row.format("a") + row.format("b"))
+    refs, warnings = camera_ref.read_camera_csv(table)
+    assert not warnings and len(refs) == 2
+    r = refs[0]
+    assert (r.x, r.y, r.z, r.roll, r.pitch, r.yaw) == (31.46, 59.84, 225, 1, 2, -179)
+    assert (r.sigma_xy, r.sigma_z) == (.04, .03)
+    rec = wizard.classify_project_folder(root)
+    assert rec.workflow_id == "aerial_mapping"
+    assert rec.recommended_crs == "EPSG:32636"
+    assert rec.scan.reference_count == 2 and rec.scan.gps_count == 0
+    project = Project.open(root)
+    project.crs = LOCAL_CRS_TOKEN
+    project.save()
+    assert wizard.classify_project_folder(root).recommended_crs == LOCAL_CRS_TOKEN

@@ -113,3 +113,37 @@ timing and reproducible inputs. Separately prove one stereo pair, declare native
 or external dependencies, and validate disparity conventions before designing multi-view depth
 products. The same 24-photo Mac dataset can benchmark a real integrated workflow once those
 pieces exist. This patch has not run a real MMVII photo or M1 Max benchmark.
+
+## Check an aerial reconstruction against two withheld targets
+
+Use the [Agisoft aerial sample](https://www.agisoft.com/downloads/sample-data/) supplied by GeoScan.
+Keep the original `Images`, `Metadata` and `Metashape` directories together. The check reads
+the supplied project archives for camera names, marker IDs and pinned pixel measurements only.
+It requires native MMVII and the optional OpenCV matcher in the Studio Python environment.
+No Agisoft executable or network download is involved.
+
+From the repository root, choose a new output directory and run
+
+```sh
+python scripts/check_aerial.py /path/to/sample /path/to/new-project --max-error-m 0.5
+```
+
+The example limit is a regression threshold for this small block. Omit it to report errors
+without imposing a tolerance. A supplied limit applies separately to both constrained 3D
+point errors and the absolute baseline error. Check the results against project requirements
+before using any measurements. Two points cannot establish site-wide accuracy.
+
+The script copies frames 049–058, 078–088 and 116–126, checks the wizard recommendation,
+imports camera references with the supplied antenna offset, and registers the Sony DSC-RX1R
+in the project database. After matching and native alignment it runs 12 initial bundle iterations.
+Both comparisons start there and run 25 more iterations. Only the constrained run uses camera
+centre priors during adjustment. Its 0.046 m position sigma is a modelling choice for this
+sample, converted to model units. Both runs use camera positions for the final similarity fit.
+Ground targets 7 and 11 enter only after adjustment.
+
+Read `report.json` and each solution's `checks.csv`. Coordinates use UTM 36N (EPSG:32636)
+and WGS84 ellipsoidal heights in metres. The baseline combines grid distance and height
+difference. It is not a ground distance corrected for projection scale. Add the reported
+origin to `local.ply` coordinates to recover grid coordinates. The PLY contains sparse points
+and two triangulated targets identified by the `target` property. The script reads it back
+before measuring. It leaves the input data untouched and refuses an existing output directory.

@@ -216,3 +216,14 @@ def test_main_window_auto_loads_mmvii_orientation(tmp_path, monkeypatch):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_native_calibintr_orientation(tmp_path):
+    old = "Calib-PerspCentral-Foc-28000_Cam-PENTAX_K5"
+    name = "CalibIntr_CamPENTAX_K5_Foc28000"
+    (tmp_path / f"{name}.xml").write_text(SAMPLE_CALIB_XML.replace(old, name))
+    (tmp_path / "Ori-PerspCentral-IMGP4168.JPG.xml").write_text(SAMPLE_ORI_XML.replace(old, name))
+    ori = mmvii_ori.read_orientation(tmp_path)
+    assert ori.calibration_for(ori.poses[0]) is ori.calibrations[name]
+    mmvii_ori.write_orientation(tmp_path / "copy", ori)
+    assert (tmp_path / "copy" / f"{name}.xml").is_file()

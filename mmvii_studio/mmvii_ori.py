@@ -284,7 +284,7 @@ def read_orientation(folder: Path) -> MMVIIOrientation:
     """Read all poses and calibrations from an MMVII orientation folder."""
     folder = Path(folder)
     cals: dict[str, lensmod.Calibration] = {}
-    for f in sorted(folder.glob("Calib-PerspCentral-*.xml")):
+    for f in sorted(folder.glob("Calib-PerspCentral-*.xml")) + sorted(folder.glob("CalibIntr_*.xml")):
         name, cal = read_mmvii_calibration(f, source=f"MMVII ({folder.name})")
         cals[name] = cal
     poses: list[MMVIICameraPose] = []
@@ -298,7 +298,7 @@ def write_orientation(folder: Path, ori: MMVIIOrientation) -> Path:
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     for name, cal in ori.calibrations.items():
-        fname = name if name.startswith("Calib-PerspCentral-") else f"Calib-PerspCentral-{name}"
+        fname = name if name.startswith(("Calib-PerspCentral-", "CalibIntr_")) else f"Calib-PerspCentral-{name}"
         if not fname.endswith(".xml"):
             fname += ".xml"
         write_mmvii_calibration(folder / fname, name, cal)

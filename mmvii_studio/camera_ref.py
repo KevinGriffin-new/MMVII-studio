@@ -134,6 +134,7 @@ def gnss_to_camera_enu_delta(offset: GnssOffset, yaw_deg: float | None = None,
 
 def guess_camera_csv_spec(text: str) -> CameraTableSpec:
     """Auto-detect delimiter, header rows, and column indices for a camera reference CSV/TXT."""
+    text = text.lstrip("\ufeff")
     delim = gcpmod.sniff_delimiter(text)
     rows = gcpmod.read_rows(text, delim)
     skip = 0
@@ -151,21 +152,33 @@ def guess_camera_csv_spec(text: str) -> CameraTableSpec:
     for role, col in zip(("x", "y", "z", "yaw", "pitch", "roll", "sigma_xy", "sigma_z"), coords):
         spec.columns[role] = col
 
-    if skip > 0:
-        header = rows[skip - 1]
+    # read_rows drops commented headers, so they must not increase skip_rows.
+    headers = rows[:skip]
+    if not headers:
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if not line.lstrip().startswith("#"):
+                break
+            headers.extend(gcpmod.read_rows(line.lstrip()[1:].strip(), delim))
+    for header in reversed(headers):
         found: dict[str, int] = {}
         for i, raw_h in enumerate(header):
             h = re.sub(r"[\s/\-()\[\]]+", "_", raw_h.strip().lower()).strip("_")
+            h = h.removeprefix("wgs84_")
+            h = {"std_dev_hz_m": "sigma_xy", "std_dev_u_m": "sigma_z"}.get(h, h)
             for role, pat in _HEADER_HINTS.items():
                 if role not in found and re.match(pat, h):
                     found[role] = i
         if {"name", "x", "y", "z"} <= found.keys():
             spec.columns = found
+            break
     return spec
 
 
 def parse_camera_csv(text: str, spec: CameraTableSpec | None = None) -> tuple[list[CameraRef], list[str]]:
     """Parse camera reference rows from delimited text. Returns ``(refs, warnings)``."""
+    text = text.lstrip("\ufeff")
     s = spec or guess_camera_csv_spec(text)
     missing = {"name", "x", "y", "z"} - s.columns.keys()
     if missing:
