@@ -16,7 +16,7 @@ from typing import Any
 from . import batch as batchmod
 from . import exif as exifmod
 from . import gcp as gcpmod
-from . import mmvii_ori
+from . import camera_ref, mmvii_ori
 from .project import LOCAL_CRS_TOKEN, Project, is_local_crs, utm_for
 
 _SKIP_DIRS = {
@@ -95,6 +95,7 @@ class FolderScanSummary:
     image_count: int = 0
     sampled_images: int = 0
     gps_count: int = 0
+    reference_count: int = 0
     relative_altitude_count: int = 0
     has_control_files: bool = False
     bands: list[str] = field(default_factory=list)
@@ -268,6 +269,40 @@ def scan_folder_metadata(folder: Path, *, max_scan: int = 120) -> FolderScanSumm
 
     summary.bands = sorted(bands_set)
     summary.cameras = sorted(cams_set)
+    # GeoScan distributes camera positions separately from the photo EXIF.
+    tables = [root / rel for rel in summary.csv_files
+              if Path(rel).name.casefold() == "cameras_wgs84.txt"]
+    if root.name.casefold() == "images":
+        sibling = root.parent / "Metadata" / "Cameras_WGS84.txt"
+        if sibling.is_file():
+            tables.append(sibling)
+    names = {Path(im.path).name.casefold() for im in infos}
+    for table in tables:
+        try:
+            text = table.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+        try:
+            spec = camera_ref.guess_camera_csv_spec(text)
+            labels = text.lstrip().split("\n", 1)[0].lstrip("# ").split("\t")
+            if any(labels[spec.columns[key]].strip().lower() != expected
+                   for key, expected in (("x", "wgs84_lon"), ("y", "wgs84_lat"), ("z", "wgs84_h"))):
+                continue
+            refs, _ = camera_ref.parse_camera_csv(text, spec)
+        except (KeyError, IndexError, ValueError):
+            continue
+        matched = {Path(r.name).name.casefold(): r for r in refs
+                   if Path(r.name).name.casefold() in names
+                   and -180 <= r.x <= 180 and -80 <= r.y <= 84}
+        if len(matched) < 2:
+            continue
+        summary.reference_count = len(matched)
+        if not lons:
+            lons = [r.x for r in matched.values()]
+            lats = [r.y for r in matched.values()]
+        if table.parent == root.parent / "Metadata":
+            summary.csv_files.append("../Metadata/Cameras_WGS84.txt")
+        break
     if lons and lats:
         lons_s = sorted(lons)
         lats_s = sorted(lats)
@@ -554,6 +589,8 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
         )
     if scan.cameras:
         signals.append(f"Camera(s): {', '.join(scan.cameras[:4])}")
+    if scan.reference_count:
+        signals.append(f"WGS84 camera table matches {scan.reference_count} sampled images")
     if scan.gps_count:
         signals.append(f"GPS EXIF/XMP present on {scan.gps_count}/{max(1, scan.sampled_images)} sampled image(s)")
     elif scan.image_count:
@@ -586,7 +623,7 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
         signals.append(f"Includes {scan.braw_count} Blackmagic RAW (.braw) clip(s)")
 
     folder_name = Path(scan.folder).name
-    has_gps = scan.gps_count > 0
+    has_gps = scan.gps_count > 0 or scan.reference_count > 0
     is_equirect = scan.sampled_images > 0 and (scan.equirectangular_count / scan.sampled_images) >= 0.5
     is_ipad_depth = any("ipad" in c.lower() for c in scan.cameras) and bool(scan.depth_files)
 
@@ -616,7 +653,7 @@ def classify_project_folder(folder: Path, *, max_scan: int = 120) -> WorkflowRec
         wf = "turntable_masks"
         conf = "high" if turntable_hint and scan.background_candidates else "medium"
     elif has_gps and (
-        any(Path(f).stem.lower() in {"cameras", "camera_reference"} for f in scan.csv_files)
+        scan.reference_count or any(Path(f).stem.lower() in {"cameras", "camera_reference"} for f in scan.csv_files)
         or any(re.search(r"mavic|phantom|matrice|inspire|zenmuse|anafi", cam, re.I) for cam in scan.cameras)
     ):
         wf, conf = "aerial_mapping", "medium"
