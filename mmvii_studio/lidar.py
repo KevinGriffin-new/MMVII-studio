@@ -111,8 +111,8 @@ class TLSAlignmentResult:
     translation: np.ndarray  # (3,) float64
     scale: float
     rms_before: float
-    rms_after: float
-    median_error: float
+    rms_after: float | None
+    median_error: float | None
     inlier_count: int
     iterations: int
     converged: bool
@@ -123,6 +123,35 @@ class TLSAlignmentResult:
         M[:3, :3] = self.scale * self.rotation
         M[:3, 3] = self.translation
         return M
+
+    def require_exportable(self) -> None:
+        """Never publish a partial ICP estimate as an aligned product."""
+        if not self.converged or self.inlier_count < 3:
+            raise ValueError(f"ICP did not converge ({self.inlier_count} inliers). "
+                             "Check overlap, initial pose and distance threshold before exporting.")
+
+    def write_init_tls_pose(self, out_path: Path) -> Path:
+        """Export a scanner-to-reference fit for InitTLS with InvMat4x4=false.
+
+        InitTLS takes reference-to-scanner coordinates and applies its own
+        scanner-to-camera axis conversion. Keep the ICP matrix forward.
+        """
+        self.require_exportable()
+        if not math.isclose(self.scale, 1.0, abs_tol=1e-12, rel_tol=0):
+            raise ValueError("MMVII InitTLS requires a rigid pose. Export Studio Sim3 instead.")
+        pose = np.eye(4)
+        pose[:3, :3] = self.rotation.T
+        pose[:3, 3] = -(self.rotation.T @ self.translation)
+        return write_mmvii_mat4x4(pose, out_path)
+
+    def write_sim3(self, out_path: Path) -> Path:
+        """Save the full source-to-reference similarity, including scale, in Studio format."""
+        self.require_exportable()
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.savetxt(out, self.matrix_4x4, fmt="%.17g",
+                   header="Studio Sim3 source to reference (scale included). Not an MMVII InitTLS pose.")
+        return out
 
     def transform_points(self, pts: np.ndarray) -> np.ndarray:
         p = np.asarray(pts, dtype=np.float64)
@@ -146,13 +175,19 @@ def quaternion_wxyz_to_matrix(q: Sequence[float]) -> np.ndarray:
 
 
 def write_mmvii_mat4x4(matrix_4x4: np.ndarray, out_path: Path) -> Path:
-    """Write a 4x4 transform matrix text file compatible with ``MMVII InitTLS PoseMat4x4=``."""
+    """Write a rigid reference-to-scanner matrix verbatim. For ICP use TLSAlignmentResult.write_init_tls_pose."""
     M = np.asarray(matrix_4x4, dtype=np.float64)
     if M.shape != (4, 4):
         raise ValueError(f"Expected 4x4 matrix, got {M.shape}")
+    R = M[:3, :3]
+    if (not np.isfinite(M).all() or
+            not np.allclose(M[3], [0, 0, 0, 1], atol=1e-12, rtol=0) or
+            not np.allclose(R.T @ R, np.eye(3), atol=1e-10, rtol=0) or
+            np.linalg.det(R) <= 0):
+        raise ValueError("MMVII InitTLS requires a rigid pose. Export a scaled cloud or Studio Sim3 instead.")
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    lines = [" ".join(f"{M[r, c]:.12g}" for c in range(4)) for r in range(4)]
+    lines = [" ".join(f"{M[r, c]:.17g}" for c in range(4)) for r in range(4)]
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
@@ -646,7 +681,7 @@ def export_ply_cloud(
     binary: bool = True,
 ) -> Path:
     """Write a PLY point cloud compatible with MMVII ``ImportTLS`` and ``LidarPhotogra``."""
-    pts = np.asarray(xyz, dtype=np.float32)
+    pts = np.asarray(xyz, dtype=np.float64)
     n = int(pts.shape[0])
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -658,9 +693,9 @@ def export_ply_cloud(
         "ply",
         f"format {'binary_little_endian' if binary else 'ascii'} 1.0",
         f"element vertex {n}",
-        "property float x",
-        "property float y",
-        "property float z",
+        "property double x",
+        "property double y",
+        "property double z",
     ]
     if has_rgb:
         header += ["property uchar red", "property uchar green", "property uchar blue"]
@@ -671,7 +706,7 @@ def export_ply_cloud(
     with out.open("wb") as fh:
         fh.write("\n".join(header).encode("ascii"))
         if binary:
-            fields_dt = [("x", "<f4"), ("y", "<f4"), ("z", "<f4")]
+            fields_dt = [("x", "<f8"), ("y", "<f8"), ("z", "<f8")]
             if has_rgb:
                 fields_dt += [("red", "u1"), ("green", "u1"), ("blue", "u1")]
             if has_int:
@@ -689,22 +724,33 @@ def export_ply_cloud(
             c_u8 = np.clip(colors, 0, 255).astype(np.uint8) if has_rgb else None
             i_f32 = np.asarray(intensity, dtype=np.float32) if has_int else None
             for k in range(n):
-                row = f"{pts[k, 0]:.6f} {pts[k, 1]:.6f} {pts[k, 2]:.6f}"
+                row = f"{pts[k, 0]:.17g} {pts[k, 1]:.17g} {pts[k, 2]:.17g}"
                 if c_u8 is not None:
                     row += f" {int(c_u8[k, 0])} {int(c_u8[k, 1])} {int(c_u8[k, 2])}"
                 if i_f32 is not None:
-                    row += f" {float(i_f32[k]):.6g}"
+                    row += f" {float(i_f32[k]):.9g}"
                 lines.append(row)
             fh.write(("\n".join(lines) + ("\n" if lines else "")).encode("ascii"))
     return out
 
 
 def voxel_downsample(cloud: TLSCloud, voxel_size: float) -> TLSCloud:
-    """Fast pure-NumPy voxel grid downsampling preserving representative point/color/intensity."""
+    """Fast pure-NumPy voxel grid downsampling preserving representative point/color/intensity.
+
+    Packs shifted integer voxel coordinates into a single 64-bit integer key (21 bits/axis,
+    covering >2M voxels per axis) so ``np.unique`` runs ~10x faster than 2D ``axis=0`` sorting.
+    """
     if voxel_size <= 0 or cloud.count == 0:
         return cloud
-    keys = np.floor(cloud.xyz / float(voxel_size)).astype(np.int64)
-    _, first_idx = np.unique(keys, axis=0, return_index=True)
+    inv_v = 1.0 / float(voxel_size)
+    keys = np.floor(cloud.xyz * inv_v).astype(np.int64)
+    kmin = keys.min(axis=0)
+    shifted = keys - kmin
+    if int(shifted.max()) < (1 << 21):
+        packed = (shifted[:, 0] << 42) | (shifted[:, 1] << 21) | shifted[:, 2]
+        _, first_idx = np.unique(packed, return_index=True)
+    else:
+        _, first_idx = np.unique(keys, axis=0, return_index=True)
     first_idx.sort()
     return TLSCloud(
         xyz=cloud.xyz[first_idx],
@@ -780,6 +826,8 @@ def _umeyama_alignment(src: np.ndarray, dst: np.ndarray, *, allow_scale: bool) -
     cd = dst - mu_d
     cov = (cd.T @ cs) / float(len(src))
     U, D, Vt = np.linalg.svd(cov)
+    if D[1] <= D[0] * 3 * np.finfo(float).eps:
+        raise ValueError("ICP requires non-collinear correspondences. Check overlap and initial pose.")
     S = np.eye(3, dtype=np.float64)
     if np.linalg.det(U) * np.linalg.det(Vt) < 0.0:
         S[2, 2] = -1.0
@@ -793,20 +841,65 @@ def _umeyama_alignment(src: np.ndarray, dst: np.ndarray, *, allow_scale: bool) -
     return R, t, scale
 
 
+class _TargetNNIndex:
+    """Fast reusable 3D nearest-neighbor index built once per ICP target cloud.
+
+    Uses VTK's compiled C++ ``vtkStaticPointLocator`` when available (15x-40x faster
+    than brute-force O(N*M) matrices), with a chunked float64 direct-distance fallback.
+    """
+
+    def __init__(self, dst: np.ndarray):
+        self.dst = np.ascontiguousarray(dst, dtype=np.float64)
+        self._vtk_loc = None
+        self._vtk_pd = None
+        if len(self.dst) >= 128:
+            try:
+                from vtkmodules.util import numpy_support
+                from vtkmodules.vtkCommonCore import vtkPoints
+                from vtkmodules.vtkCommonDataModel import vtkPolyData, vtkStaticPointLocator
+
+                pts = vtkPoints()
+                pts.SetData(numpy_support.numpy_to_vtk(self.dst, deep=True))
+                pd = vtkPolyData()
+                pd.SetPoints(pts)
+                loc = vtkStaticPointLocator()
+                loc.SetDataSet(pd)
+                loc.BuildLocator()
+                self._vtk_pd = pd
+                self._vtk_loc = loc
+            except Exception:
+                self._vtk_loc = None
+
+    def query(self, src: np.ndarray, chunk_size: int = 512) -> tuple[np.ndarray, np.ndarray]:
+        if self._vtk_loc is not None:
+            find = self._vtk_loc.FindClosestPoint
+            idx = np.fromiter((find(p) for p in src.tolist()), dtype=np.int64, count=len(src))
+            diff = src - self.dst[idx]
+            dists = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+            return idx, dists
+
+        # Subtract first. Even centred dot products lose close neighbours in wide scenes.
+        # Reuse two (chunk, target) buffers rather than a full (chunk, target, 3) array.
+        idx_out = np.empty(len(src), dtype=np.int64)
+        buf = np.empty((min(chunk_size, len(src)), len(self.dst)), dtype=np.float64)
+        tmp = np.empty_like(buf)
+        for start in range(0, len(src), chunk_size):
+            sub = src[start : start + chunk_size]
+            d2, delta = buf[:len(sub)], tmp[:len(sub)]
+            for axis in range(3):
+                dest = delta if axis else d2
+                np.subtract(sub[:, axis, None], self.dst[None, :, axis], out=dest)
+                np.square(dest, out=dest)
+                if axis:
+                    d2 += delta
+            idx_out[start : start + len(sub)] = np.argmin(d2, axis=1)
+        diff = src - self.dst[idx_out]
+        return idx_out, np.sqrt(np.einsum("ij,ij->i", diff, diff))
+
+
 def _nearest_neighbors_chunked(src: np.ndarray, dst: np.ndarray, chunk_size: int = 512) -> tuple[np.ndarray, np.ndarray]:
-    """Exact L2 nearest neighbor indices & distances using chunked BLAS matrix products."""
-    n = len(src)
-    idx_out = np.empty(n, dtype=np.int64)
-    d2_out = np.empty(n, dtype=np.float64)
-    dst_sq = np.sum(dst * dst, axis=1)[None, :]  # (1, M)
-    for start in range(0, n, chunk_size):
-        sub = src[start : start + chunk_size]
-        sub_sq = np.sum(sub * sub, axis=1)[:, None]
-        d2 = np.maximum(0.0, sub_sq + dst_sq - 2.0 * (sub @ dst.T))
-        best = np.argmin(d2, axis=1)
-        idx_out[start : start + len(sub)] = best
-        d2_out[start : start + len(sub)] = d2[np.arange(len(sub)), best]
-    return idx_out, np.sqrt(d2_out)
+    """Exact L2 nearest neighbor indices & distances."""
+    return _TargetNNIndex(dst).query(src, chunk_size=chunk_size)
 
 
 def align_tls_to_reference(
@@ -835,6 +928,11 @@ def align_tls_to_reference(
     if dst_all.ndim != 2 or dst_all.shape[1] != 3 or len(dst_all) < 3:
         raise ValueError("target_xyz must be an (M, 3) array with at least 3 points")
 
+    if max_sample_points < 3 or max_iterations < 1:
+        raise ValueError("ICP requires at least three sample points and one iteration")
+    if not np.isfinite(src_all).all() or not np.isfinite(dst_all).all():
+        raise ValueError("ICP requires finite coordinates")
+
     if len(src_all) > max_sample_points:
         step = max(1, len(src_all) // max_sample_points)
         src = src_all[::step][:max_sample_points]
@@ -846,12 +944,14 @@ def align_tls_to_reference(
     else:
         dst = dst_all
 
+    nn_index = _TargetNNIndex(dst)
+
     R = np.eye(3, dtype=np.float64) if init_rotation is None else np.asarray(init_rotation, dtype=np.float64).copy()
     t = np.zeros(3, dtype=np.float64) if init_translation is None else np.asarray(init_translation, dtype=np.float64).copy()
     scale = float(init_scale)
 
     cur_raw = scale * (src @ R.T) + t
-    nn_idx, dists = _nearest_neighbors_chunked(cur_raw, dst)
+    nn_idx, dists = nn_index.query(cur_raw)
     rms_before = float(np.sqrt(np.mean(dists * dists)))
 
     # When estimating unknown scale (e.g. unscaled No-GPS SfM cloud -> metric TLS),
@@ -866,42 +966,42 @@ def align_tls_to_reference(
             t = med_d - scale * med_s
 
     cur = scale * (src @ R.T) + t
-    nn_idx, dists = _nearest_neighbors_chunked(cur, dst)
-    prev_rms = float(np.sqrt(np.mean(dists * dists)))
-    converged = False
-    it = 0
-
+    nn_idx, dists = nn_index.query(cur)
     frac = float(np.clip(trim_fraction, 0.2, 1.0))
-    inlier_mask = np.ones(len(src), dtype=bool)
 
-    for it in range(1, max_iterations + 1):
-        mask = np.ones(len(src), dtype=bool)
+    def select_inliers(distances: np.ndarray) -> np.ndarray:
+        mask = np.isfinite(distances)
         if max_correspondence_dist is not None and max_correspondence_dist > 0:
-            mask &= (dists <= float(max_correspondence_dist))
-        if frac < 1.0 and int(mask.sum()) >= 6:
-            thresh = float(np.quantile(dists[mask], frac))
-            mask &= (dists <= thresh)
-        if int(mask.sum()) < 3:
-            break
-        inlier_mask = mask
+            mask &= distances <= max_correspondence_dist
+        if frac < 1.0 and mask.sum() >= 6:
+            mask &= distances <= np.quantile(distances[mask], frac)
+        return mask
 
+    converged = False
+    mask = select_inliers(dists)
+    for it in range(1, max_iterations + 1):
+        if mask.sum() < 3:
+            break
+        prev_rms = float(np.sqrt(np.mean(dists[mask] ** 2)))
         dR, dt, ds = _umeyama_alignment(cur[mask], dst[nn_idx[mask]], allow_scale=allow_scale)
         R = dR @ R
         t = ds * (dR @ t) + dt
         scale *= ds
 
         cur = scale * (src @ R.T) + t
-        nn_idx, dists = _nearest_neighbors_chunked(cur, dst)
+        nn_idx, dists = nn_index.query(cur)
+        # Re-evaluate the distance gate and trim on the returned transform.
+        mask = select_inliers(dists)
+        if mask.sum() < 3:
+            break
         rms = float(np.sqrt(np.mean(dists[mask] ** 2)))
         if abs(prev_rms - rms) < tol:
             converged = True
-            prev_rms = rms
             break
-        prev_rms = rms
 
-    inlier_dists = dists[inlier_mask] if np.any(inlier_mask) else dists
-    rms_after = float(np.sqrt(np.mean(inlier_dists * inlier_dists)))
-    median_err = float(np.median(inlier_dists))
+    inlier_dists = dists[mask]
+    rms_after = float(np.sqrt(np.mean(inlier_dists ** 2))) if inlier_dists.size else None
+    median_err = float(np.median(inlier_dists)) if inlier_dists.size else None
     return TLSAlignmentResult(
         rotation=R,
         translation=t,

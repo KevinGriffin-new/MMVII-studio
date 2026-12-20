@@ -251,6 +251,36 @@ def read_radiometry_meta(path: Path, rel_path: str = "") -> RadiometryMeta:
     )
 
 
+import functools
+
+
+@functools.lru_cache(maxsize=32)
+def _vignette_map_cached(
+    height: int,
+    width: int,
+    center: tuple[float, float] | None,
+    poly_key: tuple[float, ...],
+) -> np.ndarray:
+    if not poly_key:
+        arr = np.ones((height, width), dtype=np.float32)
+        arr.setflags(write=False)
+        return arr
+    cx, cy = center if center is not None else (width * 0.5, height * 0.5)
+    y = np.arange(height, dtype=np.float32) - np.float32(cy)
+    x = np.arange(width, dtype=np.float32) - np.float32(cx)
+    r = np.hypot(x[None, :], y[:, None])
+    # Horner evaluation for 1 + r*(c0 + r*(c1 + ...))
+    acc = np.zeros_like(r)
+    for c in reversed(poly_key):
+        acc += np.float32(c)
+        acc *= r
+    acc += np.float32(1.0)
+    np.maximum(acc, np.float32(0.05), out=acc)
+    np.divide(np.float32(1.0), acc, out=acc)
+    acc.setflags(write=False)
+    return acc
+
+
 def vignette_map(height: int, width: int, center: tuple[float, float] | None,
                  poly: Sequence[float]) -> np.ndarray:
     """Compute multiplicative vignette correction factor ``1 / k(r)`` (float32, shape HxW).
@@ -258,18 +288,9 @@ def vignette_map(height: int, width: int, center: tuple[float, float] | None,
     Uses MicaSense / DJI radial model: ``k(r) = 1 + c0*r + c1*r^2 + ... + c_{n-1}*r^n``,
     returning ``1 / k(r)`` (clipped safely so a bad polynomial never divides by zero).
     """
-    if not poly:
-        return np.ones((height, width), dtype=np.float32)
-    cx, cy = center if center is not None else (width * 0.5, height * 0.5)
-    y = np.arange(height, dtype=np.float32) - np.float32(cy)
-    x = np.arange(width, dtype=np.float32) - np.float32(cx)
-    r = np.hypot(x[None, :], y[:, None])
-    # Horner evaluation for 1 + r*(c0 + r*(c1 + ...))
-    acc = np.zeros_like(r)
-    for c in reversed(poly):
-        acc = (acc + np.float32(c)) * r
-    k = np.maximum(1.0 + acc, np.float32(0.05))
-    return (np.float32(1.0) / k).astype(np.float32)
+    c_key = (float(center[0]), float(center[1])) if center is not None else None
+    p_key = tuple(float(c) for c in poly) if poly else ()
+    return _vignette_map_cached(int(height), int(width), c_key, p_key)
 
 
 def raw_to_radiance(raw: np.ndarray, meta: RadiometryMeta,
@@ -279,29 +300,35 @@ def raw_to_radiance(raw: np.ndarray, meta: RadiometryMeta,
     Implements the MicaSense radiometric calibration model:
       ``L = V(x,y) * (a1 / g) * ((DN - DN_black) / DN_max) / (t_e + a2*y - a3*t_e*y)``
     """
-    arr = np.asarray(raw, dtype=np.float32)
+    arr = np.asarray(raw)
     if arr.ndim == 3:
         arr = arr[..., 0]
     h, w = arr.shape
-    dn_max = np.float32(65535.0 if meta.bit_depth >= 12 else 255.0)
-    norm = np.maximum(arr - np.float32(meta.black_level), np.float32(0.0)) / dn_max
+    out = np.array(arr, dtype=np.float32, copy=True)
+    if meta.black_level != 0.0:
+        out -= np.float32(meta.black_level)
+    np.maximum(out, np.float32(0.0), out=out)
 
     if vig is None:
         vig = vignette_map(h, w, meta.vignette_center, meta.vignette_poly)
 
-    # Row-gradient rolling-shutter exposure term
+    dn_max = 65535.0 if meta.bit_depth >= 12 else 255.0
+    base_scale = np.float32(meta.rad_a1 / (max(meta.gain, 1e-9) * dn_max))
+
+    # Row-gradient rolling-shutter exposure term (1D column vector, fused with scalar gain)
     t_e = np.float32(max(meta.exposure_s, 1e-9))
     if meta.rad_a2 != 0.0 or meta.rad_a3 != 0.0:
         rows = np.arange(h, dtype=np.float32)[:, None]
         row_denom = np.maximum(
-            t_e + np.float32(meta.rad_a2) * rows - np.float32(meta.rad_a3) * t_e * rows,
+            t_e + np.float32(meta.rad_a2 - meta.rad_a3 * float(t_e)) * rows,
             np.float32(1e-9),
         )
+        out *= (base_scale / row_denom)
     else:
-        row_denom = t_e
+        out *= (base_scale / t_e)
 
-    scale = np.float32(meta.rad_a1 / max(meta.gain, 1e-9))
-    return (norm * vig * scale / row_denom).astype(np.float32)
+    out *= vig
+    return out
 
 
 def calibrate_panel_factor(
@@ -488,7 +515,11 @@ def evaluate_band_math(expr: str, bands: Mapping[str, np.ndarray]) -> np.ndarray
                 if isinstance(node.op, ast.Mult):
                     return a * b
                 if isinstance(node.op, ast.Div):
-                    return np.where(b != 0, a / b, np.nan)
+                    if np.ndim(a) == 0 and np.ndim(b) == 0:
+                        return np.float32(a / b) if b != 0 else np.float32(np.nan)
+                    shape = np.broadcast_shapes(np.shape(a), np.shape(b))
+                    out_div = np.full(shape, np.float32(np.nan), dtype=np.float32)
+                    return np.divide(a, b, out=out_div, where=(b != 0))
                 if isinstance(node.op, ast.Pow):
                     return np.power(a, b)
             raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")

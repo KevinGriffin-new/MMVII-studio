@@ -178,7 +178,14 @@ def test_icp_rigid_and_sim3_coregistration(tmp_path):
     assert np.allclose(res_sim.translation, t_true, atol=1e-3)
 
     # Export MMVII InitTLS PoseMat4x4
-    mat_path = lidar.write_mmvii_mat4x4(res_sim.matrix_4x4, tmp_path / "pose.mat4x4")
+    with pytest.raises(ValueError, match="rigid"):
+        lidar.write_mmvii_mat4x4(res_sim.matrix_4x4, tmp_path / "pose.mat4x4")
+    assert not (tmp_path / "pose.mat4x4").exists()
+    with pytest.raises(ValueError, match="rigid"):
+        res_sim.write_init_tls_pose(tmp_path / "pose.mat4x4")
+    rigid_path = res_rigid.write_init_tls_pose(tmp_path / "pose.mat4x4")
+    np.testing.assert_allclose(np.loadtxt(rigid_path) @ res_rigid.matrix_4x4, np.eye(4), atol=1e-12)
+    mat_path = res_sim.write_sim3(tmp_path / "sim3.txt")
     loaded_mat = np.loadtxt(mat_path)
     assert loaded_mat.shape == (4, 4)
     assert np.allclose(loaded_mat, res_sim.matrix_4x4, atol=1e-6)
@@ -286,6 +293,7 @@ def test_mcp_tls_tools_and_qt_dialog(tmp_path):
     aln_sc = resp_aln["result"]["structuredContent"]
     assert aln_sc["rms_after"] < 1e-4
     assert out_ply.is_file() and out_mat.is_file()
+    np.testing.assert_allclose(np.loadtxt(out_mat) @ aln_sc["matrix_4x4"], np.eye(4), atol=1e-12)
 
     # Headless Qt dialog inspection check
     app = QApplication.instance() or QApplication([])
@@ -300,3 +308,131 @@ def test_mcp_tls_tools_and_qt_dialog(tmp_path):
     finally:
         dlg.close()
         app.processEvents()
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_projected_ply_preserves_millimetres(tmp_path, binary):
+    xyz = np.array([[500000.123456789, 5500000.001, 8.123456789],
+                    [500000.123456789, 5500000.002, 8.123456789]])
+    rgb = np.array([[1, 2, 3], [255, 0, 77]], dtype=np.uint8)
+    intensity = np.array([.12345678, .25], dtype=np.float32)
+    path = lidar.export_ply_cloud(tmp_path / "utm.ply", xyz, binary=binary, colors=rgb, intensity=intensity)
+    cloud = lidar.load_ply_cloud(path)
+    np.testing.assert_array_equal(cloud.xyz, xyz)
+    np.testing.assert_array_equal(cloud.colors, rgb)
+    np.testing.assert_array_equal(cloud.intensity, intensity)
+
+
+@pytest.mark.parametrize("origin", [(0, 0, 0), (500000, 5500000, 100), (-2300000, -3700000, 4700000)])
+@pytest.mark.parametrize("count", [4, 256])
+def test_nearest_and_rigid_fit_at_different_origins(origin, count):
+    # Small clouds force NumPy. Larger clouds exercise the optional VTK locator.
+    pts = np.random.default_rng(34).uniform(0, 1000, (count, 3))
+    pts[:4] = [[0, 0, 0], [0, .001, 0], [1000, 1000, 100], [0, 0, 1]]
+    pts += origin
+    src = pts + [.0002, -.0001, .0001]
+    idx, dist = lidar._nearest_neighbors_chunked(src, pts, chunk_size=3)
+    expected = np.linalg.norm(src[:, None] - pts[None, :], axis=2)
+    np.testing.assert_array_equal(idx, expected.argmin(axis=1))
+    np.testing.assert_allclose(dist, expected.min(axis=1), atol=1e-13, rtol=0)
+    fit = lidar.align_tls_to_reference(src, pts, trim_fraction=1.0)
+    assert fit.converged and fit.inlier_count == count
+    np.testing.assert_allclose(fit.transform_points(src), pts, rtol=0, atol=1e-7)
+
+
+def _call_align(src, ref, **options):
+    return MCPServer().handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "align_tls_clouds", "arguments": {
+            "source_cloud": str(src), "reference_cloud": str(ref), **options}},
+    })["result"]
+
+
+def test_icp_insufficient_overlap_does_not_export(tmp_path):
+    pts = np.vstack([np.zeros(3), np.eye(3)])
+    src = lidar.export_ply_cloud(tmp_path / "src.ply", pts)
+    ref = lidar.export_ply_cloud(tmp_path / "ref.ply", pts + 100)
+    out = tmp_path / "existing.ply"
+    out.write_bytes(b"previous result")
+    pose = tmp_path / "pose.mat4x4"
+    diag = _call_align(src, ref, max_correspondence_dist=.05)["structuredContent"]
+    assert diag["inlier_count"] == 0 and not diag["converged"]
+    assert diag["rms_after"] is None and diag["median_error"] is None
+    error = _call_align(src, ref, max_correspondence_dist=.05, out_ply=str(out), out_mat4x4=str(pose))
+    assert error["isError"] and not pose.exists()
+    assert out.read_bytes() == b"previous result"
+    partial = pts.copy()
+    partial[2:] += 100
+    fit = lidar.align_tls_to_reference(pts, partial, max_correspondence_dist=.05)
+    assert fit.inlier_count == 2 and not fit.converged
+    with pytest.raises(ValueError, match="did not converge"):
+        fit.require_exportable()
+
+
+def test_sim3_mcp_keeps_scale_and_rejects_rigid_export(tmp_path):
+    pts = np.random.default_rng(42).normal(size=(80, 3))
+    target = pts * 1.23456789123 + [500000., 5500000., 200.]
+    src = lidar.export_ply_cloud(tmp_path / "src.ply", pts)
+    ref = lidar.export_ply_cloud(tmp_path / "ref.ply", target)
+    out = tmp_path / "aligned.ply"
+    mat = tmp_path / "transform.txt"
+    rejected = _call_align(src, ref, allow_scale=True, out_ply=str(out), out_mat4x4=str(mat))
+    assert rejected["isError"] and not out.exists() and not mat.exists()
+    ok = _call_align(src, ref, allow_scale=True, out_ply=str(out), out_sim3=str(mat))
+    result = ok["structuredContent"]
+    assert result["converged"]
+    np.testing.assert_array_equal(result["matrix_4x4"], np.loadtxt(mat))
+    np.testing.assert_allclose(lidar.load_ply_cloud(out).xyz, target, atol=1e-7, rtol=0)
+
+
+def test_icp_rejects_degenerate_fit_and_iteration_limit():
+    line = np.arange(12.).reshape(4, 3)
+    with pytest.raises(ValueError, match="non-collinear"):
+        lidar.align_tls_to_reference(line, line)
+    pts = np.vstack([np.zeros(3), np.eye(3)])
+    fit = lidar.align_tls_to_reference(pts, pts + .02, max_iterations=1)
+    assert not fit.converged
+    with pytest.raises(ValueError, match="did not converge"):
+        fit.require_exportable()
+
+
+def test_inlier_count_uses_final_pose():
+    # Four initial matches move the fifth point inside the distance gate.
+    pts = np.vstack([np.zeros(3), np.eye(3), np.ones(3)])
+    ref = pts + [.04, 0, 0]
+    ref[-1, 0] += .02
+    fit = lidar.align_tls_to_reference(pts, ref, max_iterations=1, max_correspondence_dist=.05)
+    assert fit.inlier_count == 5
+    assert fit.rms_after == pytest.approx(.02 / np.sqrt(5))
+
+
+def test_native_init_tls_recovers_scanner_pose(tmp_path):
+    """Run the real PLY -> ImportTLS -> InitTLS path when MMVII is installed."""
+    import xml.etree.ElementTree as ET
+    from mmvii_studio import mmvii
+
+    if not mmvii.find_mmvii():
+        pytest.skip("MMVII binary not available")
+    # A regular angular raster, with vertical samples contiguous in each column.
+    angles = np.linspace(-np.pi / 4, np.pi / 4, 101)
+    theta, phi = np.meshgrid(angles, angles, indexing="ij")
+    xyz = (5 + .2 * theta.ravel()[:, None]) * np.column_stack([(np.cos(theta) * np.cos(phi)).ravel(),
+                               (np.sin(theta) * np.cos(phi)).ravel(), np.sin(phi).ravel()])
+    lidar.export_ply_cloud(tmp_path / "scan.ply", xyz, intensity=np.linspace(.1, .9, len(xyz)))
+    args = lidar.build_import_tls_args("scan.ply", "St1", "Sc1", structured=True)
+    mmvii.run(args, cwd=tmp_path, timeout=30)
+
+    R = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    center = np.array([2., 3., 4.])
+    fit = lidar.align_tls_to_reference(xyz, xyz @ R.T + center, init_rotation=R,
+                                       init_translation=center, trim_fraction=1.)
+    fit.write_init_tls_pose(tmp_path / "pose.txt")
+    args = lidar.build_init_tls_args("St1-Sc1.tsl.gif", "Check", nb_patches=20, pose_mat4x4="pose.txt")
+    mmvii.run(args, cwd=tmp_path, timeout=30)
+    ori = tmp_path / "MMVII-PhgrProj" / "Ori" / "Check" / "Ori-Scan-St1-Sc1.tsl.gif.xml"
+    pose = ET.parse(ori).find(".//CameraPose")
+    np.testing.assert_allclose(np.fromstring(pose.findtext("Center"), sep=" "), center, atol=1e-9, rtol=0)
+    axes = np.column_stack([np.fromstring(pose.findtext(f"RotMatrix/Axe{k}"), sep=" ") for k in "IJK"])
+    # MMVII camera right, down and forward correspond to scanner -Y, -Z and X.
+    expected = np.column_stack([-R[:, 1], -R[:, 2], R[:, 0]])
+    np.testing.assert_allclose(axes, expected, atol=1e-9, rtol=0)

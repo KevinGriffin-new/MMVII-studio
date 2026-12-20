@@ -54,16 +54,29 @@ class MaskStats:
         return 100.0 * self.valid_pixels / max(1, self.total_pixels)
 
 
+def _morph_binary_box_sum(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Exact O(H*W) sum of True pixels in each edge-padded (2*radius+1)^2 window via int32 integral image."""
+    r = int(radius)
+    k = 2 * r + 1
+    padded = np.pad(mask.astype(np.int32, copy=False), ((r, r), (r, r)), mode="edge")
+    h_p, w_p = padded.shape
+    ii = np.zeros((h_p + 1, w_p + 1), dtype=np.int32)
+    np.cumsum(padded, axis=0, dtype=np.int32, out=ii[1:, 1:])
+    np.cumsum(ii[1:, 1:], axis=1, dtype=np.int32, out=ii[1:, 1:])
+    return ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]
+
+
 def _morph_binary_erode(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0:
         return mask.copy()
-    return densemod._morph_min_2d(mask.astype(np.float32), radius) > 0.5
+    k = 2 * int(radius) + 1
+    return _morph_binary_box_sum(mask, radius) == (k * k)
 
 
 def _morph_binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0:
         return mask.copy()
-    return densemod._morph_max_2d(mask.astype(np.float32), radius) > 0.5
+    return _morph_binary_box_sum(mask, radius) > 0
 
 
 def _keep_largest_cc(mask: np.ndarray) -> np.ndarray:
@@ -126,25 +139,32 @@ def compute_mask_from_background_arrays(
         )
         b = np.asarray(pil_b, dtype=np.float32)
 
-    diff = a - b
-    rgb_dist = np.sqrt(np.mean(diff * diff, axis=2))  # RMS per-channel difference (0..255)
+    ar, ag, ab = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+    br, bg, bb = b[:, :, 0], b[:, :, 1], b[:, :, 2]
+    inv3 = np.float32(1.0 / 3.0)
+
+    dr = ar - br
+    dg = ag - bg
+    db = ab - bb
+    rgb_dist = np.sqrt((dr * dr + dg * dg + db * db) * inv3)
 
     if c.shadow_tolerant:
         # Project out pure multiplicative brightness scaling (shadows on a turntable backdrop)
-        norm_b = np.sqrt(np.sum(b * b, axis=2)) + 1e-3
-        dot = np.sum(a * b, axis=2)
-        scale = np.clip(dot / (norm_b * norm_b), 0.35, 1.35)
-        chroma_res = a - b * scale[:, :, None]
-        chroma_dist = np.sqrt(np.mean(chroma_res * chroma_res, axis=2))
-        # Combine chromaticity deviation (shadow-invariant) with damped luminance deviation
-        lum_dist = np.abs(a.mean(axis=2) - b.mean(axis=2))
-        score = np.maximum(c.chroma_weight * chroma_dist, 0.55 * lum_dist)
-        # Keep pure dark-vs-bright strong contrasts via blended RGB distance
-        score = np.maximum(score, 0.65 * rgb_dist)
+        b_sq = br * br + bg * bg + bb * bb
+        norm_b = np.sqrt(b_sq) + np.float32(1e-3)
+        dot = ar * br + ag * bg + ab * bb
+        scale = np.clip(dot / (norm_b * norm_b), np.float32(0.35), np.float32(1.35))
+        cr = ar - br * scale
+        cg = ag - bg * scale
+        cb = ab - bb * scale
+        chroma_dist = np.sqrt((cr * cr + cg * cg + cb * cb) * inv3)
+        lum_dist = np.abs((dr + dg + db) * inv3)
+        score = np.maximum(np.float32(c.chroma_weight) * chroma_dist, np.float32(0.55) * lum_dist)
+        np.maximum(score, np.float32(0.65) * rgb_dist, out=score)
     else:
         score = rgb_dist
 
-    fg = score >= float(c.tolerance)
+    fg = score >= np.float32(c.tolerance)
     if c.morph_open_px > 0:
         fg = _morph_binary_dilate(_morph_binary_erode(fg, c.morph_open_px), c.morph_open_px)
     if c.morph_close_px > 0:
@@ -248,32 +268,57 @@ def generate_masks_from_background_batch(
     cfg: BackgroundMaskConfig | None = None,
     *,
     on_progress: Callable[[int, int, str], None] | None = None,
+    workers: int | None = None,
 ) -> list[MaskStats]:
     """Generate and persist background-difference masks for a batch of project images."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
     root = Path(root).resolve()
     bg_path = Path(background_path).resolve()
     if not bg_path.is_file():
         raise FileNotFoundError(f"Background image not found: {bg_path}")
     bg_rgb = _read_rgb_f32(bg_path)
     store = MaskStore(root)
-    stats: list[MaskStats] = []
-    total = len(image_paths)
-    for idx, rel in enumerate(image_paths, 1):
+
+    work_items: list[tuple[str, Path]] = []
+    for rel in image_paths:
         img_p = (root / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
         if img_p == bg_path or not img_p.is_file():
             continue
+        work_items.append((rel, img_p))
+
+    total = len(image_paths)
+    if not work_items:
+        return []
+
+    def _process(item: tuple[str, Path]) -> MaskStats:
+        rel, img_p = item
         mask = compute_mask_from_background_arrays(_read_rgb_f32(img_p), bg_rgb, cfg)
         mpath = store.save_mask(rel, mask)
-        stats.append(MaskStats(
+        return MaskStats(
             image=rel,
             mask_path=str(mpath),
             width=int(mask.shape[1]),
             height=int(mask.shape[0]),
             valid_pixels=int(mask.sum()),
             total_pixels=int(mask.size),
-        ))
-        if on_progress is not None:
-            on_progress(idx, total, rel)
+        )
+
+    n_workers = workers if workers is not None else min(8, os.cpu_count() or 1)
+    stats: list[MaskStats] = []
+    if n_workers <= 1 or len(work_items) <= 2:
+        for idx, item in enumerate(work_items, 1):
+            st = _process(item)
+            stats.append(st)
+            if on_progress is not None:
+                on_progress(idx, total, st.image)
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for idx, st in enumerate(pool.map(_process, work_items), 1):
+                stats.append(st)
+                if on_progress is not None:
+                    on_progress(idx, total, st.image)
     return stats
 
 
