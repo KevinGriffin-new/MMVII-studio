@@ -28,6 +28,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mmvii", metavar="PATH", help="Path to an MMVII executable (or MMVII folder) for this session.")
     p.add_argument("--doctor", action="store_true",
                    help="Print detected MMVII, RTKLIB, Metashape, and PROJ status and exit.")
+    p.add_argument("--wizard", metavar="FOLDER",
+                   help="Inspect photo metadata & companion files in FOLDER and print a recommended photogrammetry workflow.")
+    p.add_argument("--json", action="store_true",
+                   help="With --wizard, emit machine-readable JSON instead of plain text.")
     p.add_argument("--mcp", action="store_true",
                    help="Run the headless Model Context Protocol (MCP) server over stdio.")
     p.add_argument("-r", "--run-script", metavar="SCRIPT.PY",
@@ -64,6 +68,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.doctor:
         from . import env_discovery
         print(env_discovery.check_environment().summary())
+        return 0
+
+    if args.wizard:
+        import json
+        from . import wizard as wizmod
+        try:
+            rec = wizmod.classify_project_folder(Path(args.wizard))
+        except Exception as e:
+            print(f"Wizard error: {e}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(rec.to_dict(), indent=2))
+        else:
+            print(wizmod.format_recommendation_text(rec))
         return 0
 
     if args.mcp:

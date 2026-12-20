@@ -63,6 +63,7 @@ from .sfm_dialogs import (AnalyzeQualityDialog, CleanTiePointsDialog,
                           NativeAlignDialog, OptimizeCamerasDialog)
 from .targets_ms_dialogs import (CalibrateReflectanceDialog, DetectTargetsDialog,
                                  PrintTargetsDialog, RigCalibrationDialog, ScaleBarsDialog)
+from .wizard_dialog import ImportWorkflowWizardDialog
 from .workspace_dock import WorkspacePane
 
 ALL_BANDS = "All bands"  # shows the Multispectral (all bands as one rig) Metashape result
@@ -273,6 +274,7 @@ class MainWindow(QMainWindow):
         # 1. File
         m = self.menuBar().addMenu("&File")
         self.act_open = self._action(m, "&Open folder…", self.choose_folder, QKeySequence.StandardKey.Open)
+        self.act_wizard = self._action(m, "Import &Workflow Wizard…", self.open_workflow_wizard, "Ctrl+Shift+N")
         self.recent_menu = m.addMenu("Open &recent")
         self._fill_recent()
         m.addSeparator()
@@ -2431,4 +2433,28 @@ class MainWindow(QMainWindow):
             f"Generated {len(stats)} background mask(s) in {masksmod.MASKS_DIR}/ "
             f"(mean foreground {mean_pct:.1f}%)"
         )
+
+    def open_workflow_wizard(self):
+        from .. import wizard as wizmod
+        start = self.project.root if self.project else None
+        dlg = ImportWorkflowWizardDialog(initial_folder=start, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        folder = dlg.folder_path()
+        rec = dlg.recommendation()
+        if folder is None or rec is None:
+            return
+        wizmod.apply_wizard_setup(
+            folder,
+            rec,
+            apply_crs=dlg.cb_apply_crs.isChecked(),
+            save_batch_plan=dlg.cb_save_batch.isChecked(),
+            scan_images=False,
+        )
+        self.open_project(folder)
+        self.append_log(
+            f"Import Wizard: {rec.title} [{rec.workflow_id}] (CRS={rec.recommended_crs})"
+            + (f" — first step: {rec.steps[0].title} ({rec.steps[0].menu_or_tool})" if rec.steps else "")
+        )
+
 
