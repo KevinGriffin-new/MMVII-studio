@@ -517,6 +517,9 @@ def build_recommendation_for_workflow(
 
     scale_guidance = ""
     if workflow_id in ("local_object", "turntable_masks", "close_range_metrology"):
+        steps.append(WizardStep("Define a local frame after reconstruction", "Model ▸ Define local frame…",
+                                "Pick an origin, a point on +X and a point on the +Y side of the XY plane. "
+                                "Enter the measured X baseline for a metric view and local PLY export."))
         scale_guidance = (
             "Control files found. Verify the applied scale against an independent distance."
             if scan.has_control_files else
