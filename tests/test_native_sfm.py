@@ -375,6 +375,14 @@ def test_sfm_dialogs_and_main_window_wiring(app, tmp_path, monkeypatch):
     # 3. NativeAlignDialog
     ad = NativeAlignDialog(tmp_path, r".*\.jpg$", ["TP_MMVII"], ["TP1"], ["Ctrl"], ["Mes1"])
     assert "OriPoseEstimGlobHierarchical" in ad.preview.toPlainText()
+    assert "NbMinHom" not in ad.preview.toPlainText()
+    ad.min_pair_points.setValue(14)
+    assert ad.align_config().min_pair_points == 14
+    assert ad.preview.toPlainText().count("NbMinTieP=14") == 1
+    assert ad.preview.toPlainText().count("NbMinHom=14") == 1
+    ad.min_pair_points.setValue(0)
+    assert "NbMinHom" not in ad.preview.toPlainText()
+    assert "NbMinTieP" not in ad.preview.toPlainText()
     ad.close()
 
     # 4. OptimizeCamerasDialog with Control vs Check markers
@@ -405,3 +413,19 @@ def test_sfm_dialogs_and_main_window_wiring(app, tmp_path, monkeypatch):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_minimum_pair_points_and_subcommand_diagnostics():
+    for invalid in (0, -1, True, 1.5, "14", 2**31):
+        with pytest.raises(ValueError, match="min_pair_points"):
+            sfm.build_align_steps(sfm.AlignConfig(min_pair_points=invalid))
+    steps = sfm.build_align_steps(sfm.AlignConfig(min_pair_points=14))
+    assert [s.stage for s in steps if "NbMinTieP=14" in s.args] == ["ori-select-pairs"]
+    assert [s.stage for s in steps if "NbMinHom=14" in s.args] == ["ori-rel-pairs"]
+    cmd = ["MMVII", "OriPoseEstimRelAllPairs", "Rel", "Init"]
+    output = ("Unhandled error in Eigen operation\n"
+              "Mes=[Syscall for [/path/MMVII OriPoseEstimRelPairsOf1Im img.JPG Rel Init]]")
+    error = mmvii.MMVIIError(cmd, output, returncode=-6)
+    assert "Failed subcommand: OriPoseEstimRelPairsOf1Im img.JPG" in str(error)
+    assert error.output == output and error.returncode == -6 and error.cmd == cmd
+    assert "Failed subcommand" not in str(mmvii.MMVIIError(cmd, "no detail"))
