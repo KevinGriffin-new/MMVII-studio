@@ -386,6 +386,11 @@ splitting described above does not apply to BRAW.
   and swaps them when writing files for MMVII.
 - **GCP files.** MMVII splits fields on spaces and commas, so empty CSV fields would shift
   columns. Studio writes a clean `GCP-<set>.txt` file and imports that instead.
+- **Windows.** The MMVII executable must be a real `MMVII.exe`. Batch and command wrappers
+  (`.bat`/`.cmd`) are deliberately rejected: they re-enter through a command interpreter and
+  would escape Studio's process-ownership cleanup. Tests that fake MMVII with POSIX shebang
+  scripts, and the macOS dylib/release-script checks, skip on Windows; the rest of the suite
+  runs on `windows-latest` CI exactly as on Linux.
 
 ## Installer & Homebrew Releases
 

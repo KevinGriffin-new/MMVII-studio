@@ -214,6 +214,11 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
 
     try:
         record()
+        if not cwd.is_dir():
+            # CreateProcess reports a missing working directory as
+            # NotADirectoryError on Windows and FileNotFoundError on POSIX;
+            # normalize the type every caller sees.
+            raise FileNotFoundError(f"Working directory does not exist: {cwd}")
         check_stop()
         outputs = tuple(output_path(p) for p in expected_outputs)
         before = {p: _signature(p) for p in outputs}
@@ -243,6 +248,7 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
                 while True:
                     check_stop()
                     consume(reader)
+                    tree.watch()
                     if proc.poll() is not None:
                         break
                     cancel.wait(0.02)

@@ -220,6 +220,9 @@ def test_mcp_project_quality_ori_tiepoints_scalebars_and_bandmath(tmp_path):
     assert ndvi_p.is_file()
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="fake MMVII is a POSIX shebang script; Windows requires a real "
+                           ".exe (non-.exe launchers are rejected by design)")
 def test_mcp_async_and_sync_mmvii_jobs_and_cancel(tmp_path):
     srv = mcp_server.MCPServer()
     proj = tmp_path / "job_proj"

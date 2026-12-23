@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -124,6 +125,9 @@ def test_coded_target_cli_builders_and_validation():
         targmod.build_extract_circ_targets_cmd(targmod.TargetExtractConfig(diam_min=50, diam_max=10))
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="fake MMVII is a POSIX shebang script; Windows requires a real "
+                           ".exe (non-.exe launchers are rejected by design)")
 def test_coded_target_end_to_end_fake_mmvii(tmp_path):
     body = """
 if args and args[0] == "CodedTargetCircExtract":
@@ -169,6 +173,9 @@ if args and args[0] == "CodedTargetCircExtract":
 
 # ---------------- 2. Scale Bars & MMVII COMP3D .obs ----------------
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="fake MMVII is a POSIX shebang script; Windows requires a real "
+                           ".exe (non-.exe launchers are rejected by design)")
 def test_scalebar_store_obs_roundtrip_and_import(tmp_path):
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -234,6 +241,9 @@ def test_scalebar_3d_triangulation_error(tmp_path):
 
 # ---------------- 3. Multispectral Rigid Rig (BlockInstr) ----------------
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="fake MMVII is a POSIX shebang script; Windows requires a real "
+                           ".exe (non-.exe launchers are rejected by design)")
 def test_rig_cli_builders_and_extrinsics_recovery(tmp_path):
     cfg = rigmod.RigBlockConfig(
         block_dir="RigInit", block_out_dir="RigCalib", name_bloc="RedEdge5",
