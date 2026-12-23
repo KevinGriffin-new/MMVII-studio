@@ -108,7 +108,9 @@ def test_stream_stderr_argv_spaces_and_manifest(tmp_path):
     assert manifest["status"] == "succeeded" and manifest["returncode"] == 0
     assert manifest["elapsed_s"] > 0 and manifest["provider"] == "native MMVII"
     assert manifest["cmd"][-1] == argument and manifest["cwd"] == str(cwd)
-    assert result.log_path.read_text() == result.output
+    # The captured tail and the persistent log are the same bytes on every
+    # platform; a text-mode read would translate CRLF and mask Windows output.
+    assert result.log_path.read_bytes().decode("utf-8", "replace") == result.output
     # Reusing a run directory cannot overwrite its logs or manifest.
     with pytest.raises(FileExistsError):
         job(cwd, "echo", job_dir=tmp_path / "job")

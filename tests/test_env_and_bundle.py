@@ -147,6 +147,9 @@ def test_executable_dialog_and_env_check_gui(tmp_path, monkeypatch):
         app.processEvents()
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="macOS dylib relocation fixture: Mach-O bytes, symlinks and "
+                           "install_name_tool simulation; exercised on POSIX CI")
 def test_relocate_macos_dylibs_and_portability(tmp_path, monkeypatch):
     """Verify recursive Mach-O dylib copying, @rpath resolution, install_name_tool calls, and portability check."""
     macho_bytes = b"\xcf\xfa\xed\xfe" + b"\x00" * 32  # MH_MAGIC_64
