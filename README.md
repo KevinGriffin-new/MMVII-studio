@@ -444,6 +444,13 @@ releases automatically push `Formula/mmvii-studio.rb` and `Casks/mmvii-studio.rb
 
 ### Standalone native installer (Briefcase)
 
+Tagged releases and workflow_dispatch dry-runs of `.github/workflows/release.yml`
+build the Windows artifacts automatically: `MMVII-Studio-<ver>-windows-x64.msi`
+(ad-hoc signed until a code-signing certificate is configured) and the offline
+wheelhouse `mmvii-studio-<ver>-windows-x86_64.tar.gz`, each with a SHA-256
+sidecar. The job smoke-tests the packaged app (`--doctor`) before uploading.
+The local commands below remain for development builds on your own machine.
+
 A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
 [Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in
 `pyproject.toml`. It bundles its own Python 3.12 so the target machine needs no Python setup.
