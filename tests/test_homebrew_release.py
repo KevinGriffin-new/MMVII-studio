@@ -148,6 +148,8 @@ def test_formula_validation_errors():
         hb.render_cask(version="0.1.0", dmg_url="https://example.com/a.dmg", dmg_sha256="short")
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS release scripts; POSIX CI runs it")
 def test_macos_signing_assets_and_release_workflow():
     import plistlib
 
@@ -216,6 +218,8 @@ def test_rtklib_formula_and_pyproject_license():
         assert proc.returncode == 0, proc.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS bundle scripts; POSIX CI runs it")
 def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
     dist = tmp_path / "dist"
     dist.mkdir()
@@ -271,6 +275,8 @@ def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
     assert "build_macos_bundle.sh" in gtext
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS bundled-deps script; POSIX CI runs it")
 def test_allinone_ci_bundling_and_notices():
     notices = ROOT / "THIRD_PARTY_LICENSES.txt"
     assert notices.is_file()

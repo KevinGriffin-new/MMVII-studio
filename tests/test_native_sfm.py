@@ -308,6 +308,9 @@ if args and args[0] in ("OriPoseEstimGlobHierarchical", "OriBundleAdj"):
     return script
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="fake MMVII is a POSIX shebang script; Windows requires a real "
+                           ".exe (non-.exe launchers are rejected by design)")
 def test_run_align_and_optimize_with_fake_mmvii_and_cancellation(tmp_path):
     fake = _make_fake_mmvii(tmp_path)
     proj = tmp_path / "proj"
