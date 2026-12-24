@@ -1,0 +1,64 @@
+name: Windows MMVII probe
+
+# One-off dispatchable verification of the Windows native build (#54): builds
+# MMVII.exe from the pinned fork revision with conda PROJ/GDAL + MSVC, stages
+# it into mmvii_studio/vendor/, and proves the staged tree launches and is
+# detected by Studio's doctor as "bundled with Studio, ready". Runs on a branch
+# via workflow_dispatch; the windows-msi release job inherits the recipe once
+# this probe is green.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: Build bundled MMVII.exe and smoke-test it
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash -l {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached MMVII build (win64)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-windows-amd64-a58374545d93
+
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          auto-update-conda: true
+          conda-remove-defaults: true
+
+      - name: Install PROJ and GDAL (conda-forge)
+        run: conda install -c conda-forge -q -y proj gdal
+
+      - name: Build and stage MMVII into vendor/
+        run: scripts/build_bundled_deps_windows.sh
+
+      - name: Launch the staged engine (command inventory)
+        run: |
+          set +e
+          ./mmvii_studio/vendor/mmvii/bin/MMVII.exe > inventory.txt 2>&1
+          rc=$?
+          set -e
+          echo "inventory exit code: $rc"
+          tail -n 5 inventory.txt
+          grep -qi "OriBundleAdj" inventory.txt
+
+      - name: Studio doctor smoke (engine detected as bundled)
+        run: |
+          pip install -e .
+          QT_QPA_PLATFORM=offscreen PROJ_NETWORK=OFF mmvii-studio --doctor | tee doctor.txt
+          grep -q "bundled with Studio, ready" doctor.txt
+
+      - name: Upload staged engine and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-mmvii-probe
+          path: |
+            inventory.txt
+            doctor.txt
+          retention-days: 14
