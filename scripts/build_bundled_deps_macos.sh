@@ -8,7 +8,7 @@
 #   scripts/build_bundled_deps_macos.sh \
 #     [--cache-dir ~/.cache/mmvii-ci] \
 #     [--mmvii-repo https://github.com/KevinGriffin-new/MMVII.git] \
-#     [--mmvii-ref a58374545d9379d4ce097060fa1cebbc224f606e] \
+#     [--mmvii-ref d840dedb9efa5365660f2404f635d3726bdcc269] \
 #     [--rtklib-ver 2.5.1]
 set -euo pipefail
 
@@ -18,7 +18,7 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
 CACHE_DIR="${HOME}/.cache/mmvii-ci"
 MMVII_REPO="https://github.com/KevinGriffin-new/MMVII.git"
-MMVII_REF="a58374545d9379d4ce097060fa1cebbc224f606e"
+MMVII_REF="d840dedb9efa5365660f2404f635d3726bdcc269"
 RTKLIB_VER="2.5.1"
 RTKLIB_SHA256="ad8e56f64dd2b71e2eb8098c27925a65b027b161eae366cf5afb71402348d2e1"
 

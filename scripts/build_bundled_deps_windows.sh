@@ -17,7 +17,7 @@
 #   scripts/build_bundled_deps_windows.sh \
 #     [--cache-dir ~/.cache/mmvii-ci] \
 #     [--mmvii-repo https://github.com/KevinGriffin-new/MMVII.git] \
-#     [--mmvii-ref a58374545d9379d4ce097060fa1cebbc224f606e]
+#     [--mmvii-ref d840dedb9efa5365660f2404f635d3726bdcc269]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +26,7 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python)}"
 
 CACHE_DIR="${HOME}/.cache/mmvii-ci"
 MMVII_REPO="https://github.com/KevinGriffin-new/MMVII.git"
-MMVII_REF="a58374545d9379d4ce097060fa1cebbc224f606e"
+MMVII_REF="d840dedb9efa5365660f2404f635d3726bdcc269"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
