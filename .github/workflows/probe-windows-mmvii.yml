@@ -24,7 +24,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mmvii-ci
-          key: mmvii-deps-windows-amd64-a58374545d93
+          key: mmvii-deps-windows-amd64-d840dedb9efa
 
       - uses: conda-incubator/setup-miniconda@v4
         with:
