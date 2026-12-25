@@ -159,6 +159,14 @@ class NativeAlignDialog(QDialog):
         self.spin_tp = QSpinBox()
         self.spin_tp.setRange(100, 40000)
         self.spin_tp.setValue(4000)
+        self.spin_workers = QSpinBox()
+        self.spin_workers.setRange(0, 64)
+        self.spin_workers.setValue(0)
+        self.spin_workers.setSpecialValueText(f"Auto ({tpmod.default_match_workers()})")
+        self.spin_workers.setToolTip(
+            "Worker processes for parallel SIFT detection and pair verification "
+            "(0 uses a conservative CPU-based default; 1 runs serially)."
+        )
 
         prov_lines = [f"• {p.label}: {'available' if p.available else 'unavailable'} — {p.detail}"
                       for p in self.providers]
@@ -173,6 +181,7 @@ class NativeAlignDialog(QDialog):
         tp_form.addRow("Target MMVII MulTieP name:", self.tiep_out_edit)
         tp_form.addRow("SIFT downscale:", self.spin_downscale)
         tp_form.addRow("Keypoint / tiepoint limit:", self._pair(self.spin_kp, self.spin_tp))
+        tp_form.addRow("Matcher workers:", self.spin_workers)
         tp_form.addRow(self.prov_status)
 
         # ---- 2. MMVII SfM Pipeline ----
@@ -261,6 +270,7 @@ class NativeAlignDialog(QDialog):
         self.spin_downscale.setEnabled(mode == "opencv_sift")
         self.spin_kp.setEnabled(mode == "opencv_sift")
         self.spin_tp.setEnabled(mode == "opencv_sift")
+        self.spin_workers.setEnabled(mode == "opencv_sift")
         self.gcp3d_combo.setEnabled(self.cb_abs.isChecked())
         self.gcp2d_combo.setEnabled(self.cb_abs.isChecked())
 
@@ -287,6 +297,7 @@ class NativeAlignDialog(QDialog):
             downscale=downscale,
             keypoint_limit=self.spin_kp.value(),
             tiepoint_limit=self.spin_tp.value(),
+            workers=self.spin_workers.value(),
         )
 
     def align_config(self) -> sfm.AlignConfig:

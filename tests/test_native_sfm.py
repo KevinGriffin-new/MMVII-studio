@@ -432,3 +432,64 @@ def test_minimum_pair_points_and_subcommand_diagnostics():
     assert "Failed subcommand: OriPoseEstimRelPairsOf1Im img.JPG" in str(error)
     assert error.output == output and error.returncode == -6 and error.cmd == cmd
     assert "Failed subcommand" not in str(mmvii.MMVIIError(cmd, "no detail"))
+
+
+def test_vectorized_ratio_matcher_matches_bfmatcher_and_parallel_determinism(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    import time
+
+    # 1. Vectorized SGEMM squared-L2 ratio test matches BFMatcher.knnMatch(k=2) set exactly
+    rng = np.random.default_rng(49)
+    da = rng.uniform(0.0, 255.0, (800, 128)).astype(np.float32)
+    db = rng.uniform(0.0, 255.0, (800, 128)).astype(np.float32)
+    db[:220] = da[:220] + rng.normal(0.0, 4.0, (220, 128)).astype(np.float32)
+    na = np.einsum("ij,ij->i", da, da)
+    nb = np.einsum("ij,ij->i", db, db)
+
+    bf = cv2.BFMatcher(cv2.NORM_L2)
+    raw = bf.knnMatch(da, db, k=2)
+    bf_set = {(p[0].queryIdx, p[0].trainIdx) for p in raw if len(p) == 2 and p[0].distance < 0.75 * p[1].distance}
+    qi, ti = tpmod._match_descriptors_ratio(da, na, db, nb, 0.75, 4000, 8)
+    assert set(zip(qi.tolist(), ti.tolist())) == bf_set
+
+    # 2. Serial (workers=1) and parallel (workers=2) runs produce identical pairs & tracks
+    canvas = np.zeros((700, 1300), dtype=np.float32)
+    for sc in (8, 24, 64):
+        low = rng.normal(0.0, 45.0, (700 // sc, 1300 // sc)).astype(np.float32)
+        canvas += cv2.resize(low, (1300, 700), interpolation=cv2.INTER_LINEAR)
+    for _ in range(900):
+        cv2.circle(
+            canvas,
+            (int(rng.integers(10, 1290)), int(rng.integers(10, 690))),
+            int(rng.integers(3, 9)),
+            float(rng.choice([-110.0, 110.0])),
+            -1,
+        )
+    mosaic = np.clip(128.0 + canvas, 0.0, 255.0).astype(np.uint8)
+    names = []
+    for i in range(4):
+        fn = f"cam_{i:02d}.jpg"
+        cv2.imwrite(str(tmp_path / fn), mosaic[50:650, i * 140:i * 140 + 700])
+        names.append(fn)
+
+    serial = tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(keypoint_limit=1500, workers=1))
+    parallel_a = tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(keypoint_limit=1500, workers=2))
+    parallel_b = tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(keypoint_limit=1500, workers=2))
+
+    assert len(serial.tracks) > 30
+    assert parallel_a.metadata["workers_used"] == 2
+    assert serial.metadata["verified_pairs"] == parallel_a.metadata["verified_pairs"]
+    assert [(t.track_id, t.obs) for t in serial.tracks] == [(t.track_id, t.obs) for t in parallel_a.tracks]
+    assert [(t.track_id, t.obs) for t in parallel_a.tracks] == [(t.track_id, t.obs) for t in parallel_b.tracks]
+
+    # 3. Cancellation stops the spawned pool promptly (<1 s after signal)
+    ev = threading.Event()
+    def _signal():
+        time.sleep(0.1)
+        ev.set()
+    threading.Thread(target=_signal, daemon=True).start()
+    t0 = time.perf_counter()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(keypoint_limit=2000, workers=2), cancel=ev)
+    assert time.perf_counter() - t0 - 0.1 < 1.0
+
