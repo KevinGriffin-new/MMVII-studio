@@ -41,10 +41,7 @@ from . import mmvii_ori
 
 def default_match_workers() -> int:
     """Conservative default worker count for parallel SIFT detection and pair verification."""
-    cpus = os.cpu_count() or 1
-    if cpus <= 1:
-        return 1
-    return min(8, max(1, cpus - 1))
+    return max(1, min(8, os.cpu_count() or 1))
 
 
 @dataclass
@@ -354,8 +351,10 @@ _SINGLE_THREAD_ENV_KEYS = (
     "NUMEXPR_NUM_THREADS",
 )
 _WORKER_FEATURE_CACHE: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+_WORKER_SIFT_CACHE: dict[int, object] = {}
 _WORKER_CACHE_DIR: str = ""
 _WORKER_CACHE_MAX = 64
+_MATCH_SCORE_MAX_FLOATS = 16_000_000  # ~64 MB float32 buffer cap per chunk
 
 
 def _pair_ransac_seed(im_a: str, im_b: str) -> int:
@@ -373,35 +372,41 @@ def _match_descriptors_ratio(
     tiepoint_limit: int,
     min_matches: int,
     *,
-    chunk_rows: int = 512,
+    chunk_rows: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized chunked BLAS SGEMM squared-L2 knn(k=2) + Lowe ratio test.
+    """Vectorized BLAS SGEMM squared-L2 knn(k=2) + Lowe ratio test.
 
-    Computes ``||a - b||^2 = ||a||^2 + ||b||^2 - 2 a·b`` in L3-sized row chunks,
-    eliminating per-DMatch Python boxing and loops while matching brute-force L2
-    ``BFMatcher.knnMatch(k=2)`` + Lowe ratio numerically.
+    Maximizes ``s_ij = a_i·b_j - 0.5 * ||b_j||^2`` with two SIMD ``argmax``/``max``
+    passes (equivalent to minimizing ``||a_i - b_j||^2 = ||a_i||^2 - 2 * s_ij``),
+    avoiding full-row ``argpartition`` overhead while matching ``BFMatcher.knnMatch(k=2)``
+    + Lowe ratio numerically.
     """
     na, nb = desc_a.shape[0], desc_b.shape[0]
     if na == 0 or nb < 2:
         empty = np.empty(0, dtype=np.int32)
         return empty, empty
 
+    if chunk_rows is None:
+        chunk_rows = max(256, min(na, _MATCH_SCORE_MAX_FLOATS // max(nb, 1)))
     ratio_sq = np.float32(ratio_threshold * ratio_threshold)
     desc_bt = desc_b.T
+    half_nb = np.float32(0.5) * norm_b
     q_parts: list[np.ndarray] = []
     t_parts: list[np.ndarray] = []
     d_parts: list[np.ndarray] = []
 
     for r0 in range(0, na, chunk_rows):
         r1 = min(r0 + chunk_rows, na)
-        d2 = norm_a[r0:r1, None] + norm_b[None, :] - np.float32(2.0) * (desc_a[r0:r1] @ desc_bt)
-        np.maximum(d2, np.float32(0.0), out=d2)
-        top2 = np.argpartition(d2, (0, 1), axis=1)[:, :2]
+        scores = desc_a[r0:r1] @ desc_bt
+        scores -= half_nb[None, :]
         rows = np.arange(r1 - r0)
-        j0 = top2[:, 0]
-        j1 = top2[:, 1]
-        d0 = d2[rows, j0]
-        d1 = d2[rows, j1]
+        j0 = np.argmax(scores, axis=1)
+        s0 = scores[rows, j0]
+        scores[rows, j0] = np.float32(-np.inf)
+        s1 = np.max(scores, axis=1)
+        na_chunk = norm_a[r0:r1]
+        d0 = np.maximum(na_chunk - np.float32(2.0) * s0, np.float32(0.0))
+        d1 = np.maximum(na_chunk - np.float32(2.0) * s1, np.float32(0.0))
         keep = d0 < (ratio_sq * d1)
         if keep.any():
             q_parts.append(np.flatnonzero(keep).astype(np.int32) + r0)
@@ -434,6 +439,7 @@ def _match_worker_init(cache_dir: str) -> None:
     cv2.setNumThreads(1)
     _WORKER_CACHE_DIR = cache_dir
     _WORKER_FEATURE_CACHE.clear()
+    _WORKER_SIFT_CACHE.clear()
 
 
 def _load_cached_features(
@@ -460,18 +466,31 @@ def _detect_image_task(task: tuple[int, str, int, int, str]) -> tuple[int, int]:
     import cv2  # type: ignore
 
     img_idx, abs_path, downscale, keypoint_limit, cache_dir = task
-    img = cv2.imread(abs_path, cv2.IMREAD_GRAYSCALE)
+    d = max(1, int(downscale))
+    reduced_flags = {
+        2: cv2.IMREAD_REDUCED_GRAYSCALE_2,
+        4: cv2.IMREAD_REDUCED_GRAYSCALE_4,
+        8: cv2.IMREAD_REDUCED_GRAYSCALE_8,
+    }
+    if d in reduced_flags and Path(abs_path).suffix.lower() in (".jpg", ".jpeg"):
+        img = cv2.imread(abs_path, reduced_flags[d])
+    else:
+        img = cv2.imread(abs_path, cv2.IMREAD_GRAYSCALE)
+        if img is not None and d > 1:
+            scale = 1.0 / d
+            img = cv2.resize(img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     if img is None:
         return img_idx, 0
-    scale = 1.0 / max(1, int(downscale))
-    if scale < 1.0:
-        img = cv2.resize(img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    sift = cv2.SIFT_create(nfeatures=max(100, int(keypoint_limit)))
+    nfeat = max(100, int(keypoint_limit))
+    sift = _WORKER_SIFT_CACHE.get(nfeat)
+    if sift is None:
+        sift = cv2.SIFT_create(nfeatures=nfeat)
+        _WORKER_SIFT_CACHE[nfeat] = sift
     kps, desc = sift.detectAndCompute(img, None)
     if desc is None or len(kps) == 0:
         return img_idx, 0
 
-    inv_s = 1.0 / scale
+    inv_s = float(d)
     kp_arr = np.asarray(cv2.KeyPoint_convert(kps), dtype=np.float64) * inv_s
     desc_f32 = np.ascontiguousarray(desc, dtype=np.float32)
     norm2 = np.einsum("ij,ij->i", desc_f32, desc_f32)
