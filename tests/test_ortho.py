@@ -227,3 +227,53 @@ def test_distance_pruned_ortho_matches_exhaustive_projection_and_skips_far_camer
         expected[cand] = k + 1
     np.testing.assert_array_equal(src[mask], expected)
 
+
+def test_parallel_two_pass_ortho_byte_identical_to_serial(flight):
+    root, out, truth, _, _ = flight
+    s_serial = ortho.OrthoSettings(
+        dem=root / DEM, dem_label="DTM_serial", resolution=0.05, resampling="Bilinear", workers=1,
+    )
+    s_par = ortho.OrthoSettings(
+        dem=root / DEM, dem_label="DTM_par", resolution=0.05, resampling="Bilinear", workers=2,
+    )
+    res_s = ortho.orthorectify(out, root, UTM10, s_serial)
+    res_p = ortho.orthorectify(out, root, UTM10, s_par)
+    ps = res_s.get("Studio ortho on DTM_serial")
+    pp = res_p.get("Studio ortho on DTM_par")
+
+    assert pp.path(res_p.out_dir, "tif").read_bytes() == ps.path(res_s.out_dir, "tif").read_bytes()
+    assert pp.path(res_p.out_dir, "source").read_bytes() == ps.path(res_s.out_dir, "source").read_bytes()
+    assert pp.path(res_p.out_dir, "seams").read_text() == ps.path(res_s.out_dir, "seams").read_text()
+    assert pp.info["seam_mismatch"] == ps.info["seam_mismatch"]
+    assert pp.info["coverage"] == ps.info["coverage"]
+    assert pp.info["images_used"] == ps.info["images_used"]
+
+    # Also verify parity when occlusion_check, color_balance, and Draw Patch overrides are active.
+    patch = ortho.OrthoPatch(
+        polygon=((491000.0, 5454998.0), (491006.0, 5454998.0), (491006.0, 5455004.0), (491000.0, 5455004.0)),
+        camera_name=truth[0][0],
+    )
+    s_adv_s = ortho.OrthoSettings(
+        dem=root / DEM, dem_label="DTM_adv_s", resolution=0.1, resampling="Bilinear",
+        occlusion_check=True, color_balance=True, patches=[patch], workers=1,
+    )
+    s_adv_p = ortho.OrthoSettings(
+        dem=root / DEM, dem_label="DTM_adv_p", resolution=0.1, resampling="Bilinear",
+        occlusion_check=True, color_balance=True, patches=[patch], workers=2,
+    )
+    ra_s = ortho.orthorectify(out, root, UTM10, s_adv_s)
+    ra_p = ortho.orthorectify(out, root, UTM10, s_adv_p)
+    pa_s = ra_s.get("Studio ortho on DTM_adv_s")
+    pa_p = ra_p.get("Studio ortho on DTM_adv_p")
+    assert pa_p.path(ra_p.out_dir, "tif").read_bytes() == pa_s.path(ra_s.out_dir, "tif").read_bytes()
+    assert pa_p.path(ra_p.out_dir, "source").read_bytes() == pa_s.path(ra_s.out_dir, "source").read_bytes()
+
+
+def test_parallel_two_pass_ortho_cancellation(flight):
+    root, out, *_ = flight
+    s = ortho.OrthoSettings(
+        dem=root / DEM, dem_label="DTM_cancel", resolution=0.05, resampling="Bilinear", workers=2,
+    )
+    with pytest.raises(ortho.OrthoError, match="Cancelled"):
+        ortho.orthorectify(out, root, UTM10, s, cancelled=lambda: True)
+
