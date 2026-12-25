@@ -149,3 +149,81 @@ def test_orthorectify_refuses_local_frame_and_other_crs(flight, tmp_path):
     res.info["georeferenced"] = False
     with pytest.raises(ortho.OrthoError, match="local frame"):
         ortho.cameras_from_metashape(res, root)
+
+
+def test_resample_gray_bilinear_rgb_matches_preaveraged_gray():
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 256, (64, 80, 3), dtype=np.uint8)
+    gray = rgb.mean(axis=2, dtype=np.float32)
+    u = rng.uniform(0.0, 80.0, 2304)
+    v = rng.uniform(0.0, 64.0, 2304)
+    direct = ortho._resample_gray_bilinear(rgb, u, v)
+    from_gray = ortho._resample_gray_bilinear(gray, u, v)
+    np.testing.assert_allclose(direct, from_gray, rtol=0, atol=1e-5)
+    # 1-channel 3D image matches 2D grayscale exactly
+    np.testing.assert_array_equal(
+        ortho._resample_gray_bilinear(gray[:, :, None], u, v), from_gray
+    )
+
+
+def test_distance_pruned_ortho_matches_exhaustive_projection_and_skips_far_cameras(flight, monkeypatch):
+    root, out, _, _, _ = flight
+    projected_counts: list[int] = []
+    orig_proj = ortho.PosedCamera.to_pixels_world
+
+    def counting_proj(self, px, py, pz, p_ecef=None):
+        projected_counts.append(len(px))
+        return orig_proj(self, px, py, pz, p_ecef)
+
+    monkeypatch.setattr(ortho.PosedCamera, "to_pixels_world", counting_proj)
+    s = ortho.OrthoSettings(dem=root / DEM, dem_label="DTM_pruned", resolution=0.05, resampling="Bilinear")
+    res = ortho.orthorectify(out, root, UTM10, s)
+    p = res.get("Studio ortho on DTM_pruned")
+    src = geodata.read_geotiff(p.path(res.out_dir, "source")).data[:, :, 0].astype(np.int32)
+    tif = geodata.read_geotiff(p.path(res.out_dir, "tif"))
+    # Compute the exact exhaustive projection count across the same tiles and verify bit-identical camera selection.
+    cams, _ = ortho.cameras_from_metashape(ms.read_result(out), root)
+    frames = ortho.LocalFrames(UTM10)
+    dem = geodata.read_geotiff(root / DEM, geodata.DEM_NODATA)
+    ground = float(np.nanmedian(dem.data))
+    for c in cams:
+        c.prepare(frames)
+        c.footprint(ground)
+    rows, cols = src.shape
+    exhaustive_proj = 0
+    for r0 in range(0, rows, ortho.TILE):
+        for c0 in range(0, cols, ortho.TILE):
+            r1, c1 = min(r0 + ortho.TILE, rows), min(c0 + ortho.TILE, cols)
+            x = tif.extent[0] + (np.arange(c0, c1) + 0.5) * tif.resolution
+            y = tif.extent[3] - (np.arange(r0, r1) + 0.5) * tif.resolution_y
+            gx, gy = np.meshgrid(x, y)
+            ok = np.isfinite(dem.sample(gx.ravel(), gy.ravel()))
+            if not ok.any():
+                continue
+            tb = (x[0], x[-1], y[-1], y[0])
+            n_overlap = sum(
+                1 for c in cams
+                if not (c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2])
+            )
+            exhaustive_proj += int(ok.sum()) * n_overlap
+    tile_projections = sum(n for n in projected_counts if n != 48 * 48)
+    assert tile_projections < exhaustive_proj * 0.6
+
+    xs = tif.extent[0] + (np.arange(cols) + 0.5) * tif.resolution
+    ys = tif.extent[3] - (np.arange(rows) + 0.5) * tif.resolution_y
+    gx, gy = np.meshgrid(xs, ys)
+    mask = src > 0
+    px, py = gx[mask], gy[mask]
+    pz = dem.sample(px, py)
+    p_ecef = frames.ecef(px, py, pz)
+    best = np.full(len(px), np.inf)
+    expected = np.full(len(px), -1, dtype=np.int32)
+    for k, c in enumerate(cams):
+        u, v = orig_proj(c, px, py, pz, p_ecef)
+        inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+        d = (px - c.centre[0]) ** 2 + (py - c.centre[1]) ** 2
+        cand = inside & (d < best)
+        best[cand] = d[cand]
+        expected[cand] = k + 1
+    np.testing.assert_array_equal(src[mask], expected)
+
