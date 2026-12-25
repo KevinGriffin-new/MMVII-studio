@@ -3,12 +3,14 @@
 # mmvii_studio/vendor/ with recursively relocated dylibs for a zero-dependency .app/.dmg.
 #
 # Intended for GitHub Actions `macos-latest` (arm64) release builds and local macOS builds.
+# Relocated, portability-verified bundles are cached directly so cache hits need zero
+# Homebrew installs and are immune to Homebrew library soversion drift.
 #
 # Usage:
 #   scripts/build_bundled_deps_macos.sh \
 #     [--cache-dir ~/.cache/mmvii-ci] \
 #     [--mmvii-repo https://github.com/KevinGriffin-new/MMVII.git] \
-#     [--mmvii-ref a58374545d9379d4ce097060fa1cebbc224f606e] \
+#     [--mmvii-ref <sha>] \
 #     [--rtklib-ver 2.5.1]
 set -euo pipefail
 
@@ -18,7 +20,7 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
 CACHE_DIR="${HOME}/.cache/mmvii-ci"
 MMVII_REPO="https://github.com/KevinGriffin-new/MMVII.git"
-MMVII_REF="a58374545d9379d4ce097060fa1cebbc224f606e"
+MMVII_REF="$(tr -d '[:space:]' < "$REPO_ROOT/packaging/mmvii-ref.txt")"
 RTKLIB_VER="2.5.1"
 RTKLIB_SHA256="ad8e56f64dd2b71e2eb8098c27925a65b027b161eae366cf5afb71402348d2e1"
 
@@ -29,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     --mmvii-ref) MMVII_REF="$2"; shift 2 ;;
     --rtklib-ver) RTKLIB_VER="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *)
@@ -39,22 +41,31 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$MMVII_REF" ]; then
+  echo "MMVII_REF is empty (check packaging/mmvii-ref.txt or --mmvii-ref)" >&2
+  exit 2
+fi
+
 ARCH="$(uname -m)"
-MMVII_CACHE="$CACHE_DIR/mmvii-${MMVII_REF:0:12}-${ARCH}"
-RTKLIB_CACHE="$CACHE_DIR/rtklib-${RTKLIB_VER}-${ARCH}"
+MMVII_CACHE="$CACHE_DIR/mmvii-${MMVII_REF:0:12}-${ARCH}-relocated"
+RTKLIB_CACHE="$CACHE_DIR/rtklib-${RTKLIB_VER}-${ARCH}-relocated"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mmvii-deps-build.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# ── 1. Build or restore IGN MMVII ───────────────────────────────────────────
-if [ -x "$MMVII_CACHE/bin/MMVII" ] && [ -d "$MMVII_CACHE/MMVII-RessourceDir" ]; then
-  echo "==> Using cached MMVII: $MMVII_CACHE"
+# ── 1. Build or restore relocated IGN MMVII ─────────────────────────────────
+if [ -x "$MMVII_CACHE/bin/MMVII" ] && [ -d "$MMVII_CACHE/MMVII-RessourceDir" ] && [ -d "$MMVII_CACHE/lib" ]; then
+  echo "==> Using cached relocated MMVII: $MMVII_CACHE"
 else
   echo "==> Building MMVII (${MMVII_REF:0:12}) for ${ARCH}"
   MMVII_SRC="$WORK_DIR/MMVII"
-  git clone --depth 1 "$MMVII_REPO" "$MMVII_SRC"
-  if [ -n "$MMVII_REF" ]; then
-    git -C "$MMVII_SRC" fetch --depth 1 origin "$MMVII_REF" || true
-    git -C "$MMVII_SRC" checkout "$MMVII_REF" || true
+  git init -q "$MMVII_SRC"
+  git -C "$MMVII_SRC" remote add origin "$MMVII_REPO"
+  git -C "$MMVII_SRC" fetch --depth 1 --filter=blob:none origin "$MMVII_REF"
+  git -C "$MMVII_SRC" checkout --detach FETCH_HEAD
+  ACTUAL_REF="$(git -C "$MMVII_SRC" rev-parse HEAD)"
+  if [[ "$MMVII_REF" =~ ^[0-9a-f]{40}$ ]] && [ "$ACTUAL_REF" != "$MMVII_REF" ]; then
+    echo "Expected MMVII ref $MMVII_REF, checked out $ACTUAL_REF" >&2
+    exit 1
   fi
 
   # Apply universal Apple Clang / libc++ compatibility fixes:
@@ -86,26 +97,38 @@ PY
   LIBOMP_PREFIX="$(brew --prefix libomp)"
   NCPU="$(sysctl -n hw.ncpu)"
 
+  CMAKE_EXTRA=()
+  if command -v ccache >/dev/null 2>&1; then
+    CMAKE_EXTRA+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache)
+  fi
+
   cmake -S "$MMVII_SRC" -B "$MMVII_SRC/build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
     -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP_PREFIX}/include" \
     -DOpenMP_CXX_LIB_NAMES="omp" \
     -DOpenMP_omp_LIBRARY="${LIBOMP_PREFIX}/lib/libomp.dylib" \
-    -DvMMVII_BUILD=OFF
+    -DvMMVII_BUILD=OFF \
+    "${CMAKE_EXTRA[@]}"
 
   CMAKE_BUILD_PARALLEL_LEVEL="$NCPU" cmake --build "$MMVII_SRC/build" --target full
 
+  RAW_MMVII="$WORK_DIR/raw-mmvii"
+  mkdir -p "$RAW_MMVII/bin"
+  cp -a "$MMVII_SRC/bin/MMVII" "$RAW_MMVII/bin/MMVII"
+  cp -R "$MMVII_SRC/MMVII-RessourceDir" "$RAW_MMVII/"
+  cp -R "$MMVII_SRC/MMVII-LocalParameters" "$RAW_MMVII/"
+
   rm -rf "$MMVII_CACHE"
-  mkdir -p "$MMVII_CACHE/bin"
-  cp -a "$MMVII_SRC/bin/MMVII" "$MMVII_CACHE/bin/MMVII"
-  cp -R "$MMVII_SRC/MMVII-RessourceDir" "$MMVII_CACHE/"
-  cp -R "$MMVII_SRC/MMVII-LocalParameters" "$MMVII_CACHE/"
+  "$PYTHON_BIN" "$REPO_ROOT/scripts/bundle_mmvii.py" \
+    "$RAW_MMVII" \
+    --dest "$MMVII_CACHE" \
+    --verify
 fi
 
-# ── 2. Build or restore RTKLIB-EX (rnx2rtkp + convbin) ──────────────────────
+# ── 2. Build or restore relocated RTKLIB-EX (rnx2rtkp + convbin) ────────────
 if [ -x "$RTKLIB_CACHE/bin/rnx2rtkp" ]; then
-  echo "==> Using cached RTKLIB: $RTKLIB_CACHE"
+  echo "==> Using cached relocated RTKLIB: $RTKLIB_CACHE"
 else
   echo "==> Building RTKLIB-EX v${RTKLIB_VER} for ${ARCH}"
   TARBALL="$WORK_DIR/rtklib-${RTKLIB_VER}.tar.gz"
@@ -119,15 +142,22 @@ else
   make -C "$RTK_SRC/app/consapp/rnx2rtkp/gcc" CC=clang OPTS="$BASE_OPTS" LDLIBS="-lm"
   make -C "$RTK_SRC/app/consapp/convbin/gcc" CC=clang OPTIONS="$BASE_OPTS" LDLIBS="-lm"
 
+  RAW_RTK="$WORK_DIR/raw-rtklib"
+  mkdir -p "$RAW_RTK/bin"
+  install -m 755 "$RTK_SRC/app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$RAW_RTK/bin/rnx2rtkp"
+  install -m 755 "$RTK_SRC/app/consapp/convbin/gcc/convbin" "$RAW_RTK/bin/convbin"
+
   rm -rf "$RTKLIB_CACHE"
-  mkdir -p "$RTKLIB_CACHE/bin"
-  install -m 755 "$RTK_SRC/app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$RTKLIB_CACHE/bin/rnx2rtkp"
-  install -m 755 "$RTK_SRC/app/consapp/convbin/gcc/convbin" "$RTKLIB_CACHE/bin/convbin"
+  "$PYTHON_BIN" "$REPO_ROOT/scripts/bundle_mmvii.py" \
+    --rtklib "$RAW_RTK/bin/rnx2rtkp" \
+    --rtklib-dest "$RTKLIB_CACHE" \
+    --verify
 fi
 
-# ── 3. Stage & relocate into mmvii_studio/vendor/ and verify portability ────
+# ── 3. Stage pre-relocated bundle into mmvii_studio/vendor/ and verify ──────
 echo "==> Staging portable vendor bundle into mmvii_studio/vendor/"
 "$PYTHON_BIN" "$REPO_ROOT/scripts/bundle_mmvii.py" \
   "$MMVII_CACHE" \
   --rtklib "$RTKLIB_CACHE/bin/rnx2rtkp" \
+  --no-relocate \
   --verify

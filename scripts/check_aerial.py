@@ -90,7 +90,7 @@ def reconstruct(root, gps, *, step_timeout=600):
     free = adjust(out_ori="Free", **common)
     # RefOri expects the position sigma in the arbitrary model units.
     constrained = adjust(out_ori="Constrained", ref_ori="GNSS", ref_sigma_tr=0.046 / frame.scale, **common)
-    return free, constrained, tiepoints.read_nixy(root / nixy).tracks
+    return free, constrained, tracks.tracks
 
 
 def fit_frame(ori, gps):
@@ -141,7 +141,7 @@ def evaluate(root, ori, gps, tracks, targets, survey):
     frame, origin = fit_frame(ori, gps)
     frame.save(out)
     frame = LocalFrame.load(out)
-    metrics = [tiepoints.triangulate_track(track, ori) for track in tracks]
+    metrics = tiepoints.compute_tiepoint_metrics(tiepoints.TiePointSet("eval", list(tracks)), ori)
     good = [m.xyz for m in metrics if m.triangulated and m.image_count >= 3 and m.reprojection_error_px <= 2]
     checks = [tiepoints.triangulate_track(track, ori) for track in targets]
     if not good or not all(m.triangulated for m in checks):

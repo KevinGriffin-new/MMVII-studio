@@ -386,6 +386,11 @@ splitting described above does not apply to BRAW.
   and swaps them when writing files for MMVII.
 - **GCP files.** MMVII splits fields on spaces and commas, so empty CSV fields would shift
   columns. Studio writes a clean `GCP-<set>.txt` file and imports that instead.
+- **Windows.** The MMVII executable must be a real `MMVII.exe`. Batch and command wrappers
+  (`.bat`/`.cmd`) are deliberately rejected: they re-enter through a command interpreter and
+  would escape Studio's process-ownership cleanup. Tests that fake MMVII with POSIX shebang
+  scripts, and the macOS dylib/release-script checks, skip on Windows; the rest of the suite
+  runs on `windows-latest` CI exactly as on Linux.
 
 ## Installer & Homebrew Releases
 
@@ -443,6 +448,13 @@ and download `homebrew-release-v<ver>`. You can also optionally set repository s
 releases automatically push `Formula/mmvii-studio.rb` and `Casks/mmvii-studio.rb` to a dedicated tap.
 
 ### Standalone native installer (Briefcase)
+
+Tagged releases and workflow_dispatch dry-runs of `.github/workflows/release.yml`
+build the Windows artifacts automatically: `MMVII-Studio-<ver>-windows-x64.msi`
+(ad-hoc signed until a code-signing certificate is configured) and the offline
+wheelhouse `mmvii-studio-<ver>-windows-x86_64.tar.gz`, each with a SHA-256
+sidecar. The job smoke-tests the packaged app (`--doctor`) before uploading.
+The local commands below remain for development builds on your own machine.
 
 A standalone installer (Windows `.msi`, macOS `.dmg`, or Linux package) is built with
 [Briefcase](https://briefcase.readthedocs.io), configured under `[tool.briefcase]` in

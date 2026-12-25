@@ -99,6 +99,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Upgrade pip and build tools
         run: |
@@ -130,6 +131,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Stamp release version into checkout for Briefcase build
         env:
@@ -147,18 +149,20 @@ jobs:
               p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
           PY
 
+      - name: Cache compiled & relocated MMVII + RTKLIB bundles (arm64)
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-macos-arm64-${{ hashFiles('packaging/mmvii-ref.txt', 'scripts/build_bundled_deps_macos.sh', 'scripts/bundle_mmvii.py') }}
+
       - name: Install MMVII & RTKLIB build dependencies (Homebrew)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install cmake ninja ccache proj gdal xerces-c libomp
-
-      - name: Cache compiled MMVII & RTKLIB binaries (arm64)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/mmvii-ci
-          key: mmvii-deps-macos-arm64-a58374545d93-rtklib-2.5.1
 
       - name: Build & bundle relocatable MMVII + RTKLIB into Studio
         run: |
@@ -204,6 +208,127 @@ jobs:
           name: macos-dmg-arm64
           path: dist/homebrew/MMVII-Studio-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
           retention-days: 30
+
+  windows-msi:
+    name: Build Windows MSI & Wheelhouse (x64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Windows release gate (full suite)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PROJ_NETWORK: "OFF"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]"
+          pytest -q tests
+
+      - name: Restore cached MMVII engine (win64)
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-windows-amd64-${{ hashFiles('packaging/mmvii-ref.txt', 'scripts/build_bundled_deps_windows.sh') }}
+
+      - uses: conda-incubator/setup-miniconda@v4
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        with:
+          auto-update-conda: false
+          conda-remove-defaults: true
+
+      - name: Install PROJ and GDAL for the native build (conda-forge)
+        # Only a cache miss needs the conda toolchain contents (~5-10 min);
+        # a restored engine skips straight to staging.
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        shell: bash -l {0}
+        run: conda install -c conda-forge -q -y proj gdal
+
+      - name: Build or restore MMVII and stage it into vendor/
+        # Fresh builds are Bench-gated by the script; the staged tree lands in
+        # mmvii_studio/vendor/mmvii, which Briefcase packages with the app so
+        # the MSI installs Studio with a working bundled engine (macOS parity).
+        shell: bash -l {0}
+        run: scripts/build_bundled_deps_windows.sh
+
+      - name: Stamp release version into checkout for Briefcase build
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          ver = os.environ["VER"]
+          for p, pat, rep in (
+              (Path("pyproject.toml"), r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"'),
+              (Path("mmvii_studio/__init__.py"), r'(?m)^__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"'),
+          ):
+              txt = p.read_text(encoding="utf-8")
+              p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
+          PY
+
+      - name: Build MMVII Studio MSI with Briefcase
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip briefcase
+          briefcase create windows --no-input
+          briefcase build windows
+          briefcase package windows --adhoc-sign
+
+      - name: Smoke-test the built Windows app (doctor)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PROJ_NETWORK: "OFF"
+        run: |
+          $out = & "build/mmvii-studio/windows/app/src/MMVII Studio.exe" --doctor 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch "MMVII Studio environment \(Windows" -or $out -notmatch "bundled with Studio, ready") { exit 1 }
+
+      - name: Package offline Windows wheelhouse
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python scripts/package_wheelhouse.py \
+            --out-dir dist/homebrew \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --platform windows-x86_64
+
+      - name: Stage and checksum the MSI
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist/windows
+          mv "dist/MMVII Studio-${VER}.msi" "dist/windows/MMVII-Studio-${VER}-windows-x64.msi"
+          (cd dist/windows && sha256sum "MMVII-Studio-${VER}-windows-x64.msi" > "MMVII-Studio-${VER}-windows-x64.msi.sha256")
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi-x64
+          path: |
+            dist/windows/MMVII-Studio-${{ needs.prepare.outputs.version }}-windows-x64.msi
+            dist/windows/MMVII-Studio-${{ needs.prepare.outputs.version }}-windows-x64.msi.sha256
+          retention-days: 90
+
+      - name: Upload Windows wheelhouse artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # Deliberately not "wheelhouse-*": the Homebrew job downloads that
+          # pattern and the formula generator rejects non-brew platforms.
+          name: windows-wheelhouse-x64
+          path: |
+            dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-windows-x86_64.tar.gz
+            dist/homebrew/mmvii-studio-${{ needs.prepare.outputs.version }}-windows-x86_64.tar.gz.sha256
+          retention-days: 90
 
   homebrew-release:
     name: Build & Smoke-Test Homebrew Formula & Cask (macOS)
@@ -315,7 +440,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release & Update Formula/Cask
-    needs: [prepare, homebrew-release]
+    needs: [prepare, homebrew-release, windows-msi]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-latest
     steps:
@@ -329,6 +454,18 @@ jobs:
           name: homebrew-release-${{ needs.prepare.outputs.tag }}
           path: dist/homebrew
 
+      - name: Download Windows MSI
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-msi-x64
+          path: dist/windows
+
+      - name: Download Windows wheelhouse
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-wheelhouse-x64
+          path: dist/homebrew
+
       - name: Create or update GitHub Release with Homebrew artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -337,6 +474,11 @@ jobs:
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
         run: |
+          cat \
+            "dist/windows/MMVII-Studio-${VER}-windows-x64.msi.sha256" \
+            "dist/homebrew/mmvii-studio-${VER}-windows-x86_64.tar.gz.sha256" \
+            >> dist/homebrew/SHA256SUMS.txt
+
           cat > release-notes.md <<EOF
           ## MMVII Studio ${TAG}
 
@@ -354,6 +496,10 @@ jobs:
 
           Or download \`MMVII-Studio-${VER}-macos-arm64.dmg\` directly from the assets below.
 
+          On Windows, download \`MMVII-Studio-${VER}-windows-x64.msi\` (unsigned, so
+          SmartScreen warns on first install) or the offline wheelhouse
+          \`mmvii-studio-${VER}-windows-x86_64.tar.gz\`.
+
           ### Checksums
           \`\`\`text
           $(cat dist/homebrew/SHA256SUMS.txt)
@@ -366,6 +512,9 @@ jobs:
             dist/homebrew/SHA256SUMS.txt
             dist/homebrew/MMVII-Studio-${VER}-macos-arm64.dmg
             dist/homebrew/mmvii-studio-${VER}-*.tar.gz
+            dist/windows/MMVII-Studio-${VER}-windows-x64.msi
+            dist/windows/MMVII-Studio-${VER}-windows-x64.msi.sha256
+            dist/homebrew/mmvii-studio-${VER}-windows-x86_64.tar.gz.sha256
           )
 
           if gh release view "$TAG" >/dev/null 2>&1; then

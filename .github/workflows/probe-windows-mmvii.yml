@@ -1,0 +1,81 @@
+name: Windows MMVII probe
+
+# One-off dispatchable verification of the Windows native build (#54): builds
+# MMVII.exe from the pinned fork revision with conda PROJ/GDAL + MSVC, stages
+# it into mmvii_studio/vendor/, and proves the staged tree launches and is
+# detected by Studio's doctor as "bundled with Studio, ready".
+#
+# Shell discipline, learned from the first run: conda is active ONLY where the
+# MMVII build needs it (login shell). The staged engine is self-contained, so
+# its launch runs in a plain shell; and the doctor smoke uses a clean
+# setup-python with conda stripped from PATH - pip-installing PySide6 into the
+# conda env made conda's Library\bin DLLs shadow Qt ("DLL load failed while
+# importing QtCore"). The release job's doctor runs from the Briefcase app
+# under its own embedded Python, never from conda; this now mirrors that.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: Build bundled MMVII.exe and smoke-test it
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached MMVII build (win64)
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-windows-amd64-${{ hashFiles('packaging/mmvii-ref.txt', 'scripts/build_bundled_deps_windows.sh') }}
+
+      - uses: conda-incubator/setup-miniconda@v4
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        with:
+          auto-update-conda: false
+          conda-remove-defaults: true
+
+      - name: Install PROJ and GDAL (conda-forge)
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        shell: bash -l {0}
+        run: conda install -c conda-forge -q -y proj gdal
+
+      - name: Build and stage MMVII into vendor/
+        shell: bash -l {0}
+        run: scripts/build_bundled_deps_windows.sh
+
+      - name: Launch the staged engine in a conda-free shell (command inventory)
+        shell: bash
+        run: |
+          set +e
+          ./mmvii_studio/vendor/mmvii/bin/MMVII.exe > inventory.txt 2>&1
+          rc=$?
+          set -e
+          echo "inventory exit code: $rc"
+          tail -n 5 inventory.txt
+          grep -qi "OriBundleAdj" inventory.txt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Studio doctor smoke in a clean environment
+        shell: bash
+        run: |
+          # Strip conda from PATH: pip's PySide6 must not see conda's DLLs,
+          # exactly like the packaged app never will.
+          export PATH="$(echo "$PATH" | tr ':' '\n' | grep -vi -e miniconda -e conda | paste -sd: -)"
+          python -m pip install -e .
+          QT_QPA_PLATFORM=offscreen PROJ_NETWORK=OFF python -m mmvii_studio --doctor | tee doctor.txt
+          grep -q "bundled with Studio, ready" doctor.txt
+
+      - name: Upload staged engine reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-mmvii-probe
+          path: |
+            inventory.txt
+            doctor.txt
+          retention-days: 14

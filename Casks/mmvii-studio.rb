@@ -1,8 +1,8 @@
 cask "mmvii-studio" do
-  version "0.1.6"
-  sha256 "6e0f9f04862005f228f42b91565bae35f97ccc0bc6ef08fba9e4f992f1725537"
+  version "0.2.0"
+  sha256 "c8eb97d5578319693108d37061473c7ec32f97acd4c6fa374cced4823616ff9c"
 
-  url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.1.6/MMVII-Studio-0.1.6-macos-arm64.dmg"
+  url "https://github.com/KevinGriffin-new/MMVII-studio/releases/download/v0.2.0/MMVII-Studio-0.2.0-macos-arm64.dmg"
   name "MMVII Studio"
   desc "Desktop photogrammetry front end for IGN MMVII"
   homepage "https://github.com/KevinGriffin-new/MMVII-studio"

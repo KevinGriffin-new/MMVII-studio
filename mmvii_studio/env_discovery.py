@@ -474,6 +474,13 @@ def stage_mmvii_bundle(
 
     if relocate_dylibs and platform.system() == "Darwin" and _is_macho_file(dst_exe):
         relocate_macos_dylibs(target_root, [(src_exe, dst_exe)])
+    elif not relocate_dylibs:
+        src_lib = top_dir / "lib"
+        dst_lib_dir = target_root / "lib"
+        if src_lib.is_dir() and src_lib.resolve() != dst_lib_dir.resolve():
+            if dst_lib_dir.exists():
+                shutil.rmtree(dst_lib_dir)
+            shutil.copytree(src_lib, dst_lib_dir, symlinks=True)
 
     health = mmvii_install_health(dst_exe)
     return dst_exe, health
@@ -507,6 +514,7 @@ def stage_rtklib_bundle(
     Returns ``(staged_rnx2rtkp_path, list_of_staged_executables)``.
     """
     src_rnx = resolve_rtklib_binary(source)
+    src_top = src_rnx.parent.parent if src_rnx.parent.name.lower() == "bin" else src_rnx.parent
     target_root = Path(dest_dir) if dest_dir is not None else BUNDLED_RTKLIB_DIR
     target_bin = target_root / "bin"
     target_bin.mkdir(parents=True, exist_ok=True)
@@ -527,6 +535,13 @@ def stage_rtklib_bundle(
 
     if relocate_dylibs and platform.system() == "Darwin":
         relocate_macos_dylibs(target_root, staged_pairs)
+    elif not relocate_dylibs:
+        src_lib = src_top / "lib"
+        dst_lib_dir = target_root / "lib"
+        if src_lib.is_dir() and src_lib.resolve() != dst_lib_dir.resolve():
+            if dst_lib_dir.exists():
+                shutil.rmtree(dst_lib_dir)
+            shutil.copytree(src_lib, dst_lib_dir, symlinks=True)
 
     return target_bin / _RTKLIB_EXE_NAME, [dst for _, dst in staged_pairs]
 

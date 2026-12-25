@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -590,16 +591,18 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     bands, dtype = first.shape[2], first.dtype
     ortho = np.zeros((rows, cols, bands), dtype)
     source = np.zeros((rows, cols), np.uint16)
-    cache: dict[int, np.ndarray] = {0: first}
+    cache: OrderedDict[int, np.ndarray] = OrderedDict({0: first})
 
     def image(k: int) -> np.ndarray:
-        if k not in cache:
-            if len(cache) >= 12:
-                cache.pop(next(iter(cache)))
-            a = read_image(cams[k].path)
-            if a.shape[2] != bands:
-                raise OrthoError(f"{cams[k].path.name} has {a.shape[2]} bands, {cams[0].path.name} {bands}")
-            cache[k] = a.astype(dtype, copy=False)
+        if k in cache:
+            cache.move_to_end(k)
+            return cache[k]
+        if len(cache) >= 12:
+            cache.popitem(last=False)
+        a = read_image(cams[k].path)
+        if a.shape[2] != bands:
+            raise OrthoError(f"{cams[k].path.name} has {a.shape[2]} bands, {cams[0].path.name} {bands}")
+        cache[k] = a.astype(dtype, copy=False)
         return cache[k]
 
     cam_index_by_name = {c.name: i for i, c in enumerate(cams)}
@@ -628,21 +631,44 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
         choice = np.full(len(idx), -1)
         bu, bv = np.zeros(len(idx)), np.zeros(len(idx))
         tb = (x[0], x[-1], y[-1], y[0])
-        for k, c in enumerate(cams):
-            if c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2]:
-                continue
-            u, v = c.to_pixels_world(px, py, pz, p)
-            inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+        tx, ty = 0.5 * (tb[0] + tb[1]), 0.5 * (tb[2] + tb[3])
+        # Visit overlapping cameras nearest to the tile centre first so `best`
+        # tightens early and farther cameras skip projecting most tile pixels.
+        overlapping = [
+            k for k, c in enumerate(cams)
+            if not (c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2])
+        ]
+        overlapping.sort(key=lambda k: ((centres[k, 0] - tx) ** 2 + (centres[k, 1] - ty) ** 2, k))
+        for k in overlapping:
+            c = cams[k]
             d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
-            cand = inside & (d < best)
-            if use_occ and cand.any():
-                ci = np.flatnonzero(cand)
+            # Preserve exact lowest-index tie-breaking from sequential camera order.
+            closer = (d < best) | ((d == best) & (k < choice))
+            if not closer.any():
+                continue
+            if closer.all():
+                u, v = c.to_pixels_world(px, py, pz, p)
+                inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                if not inside.any():
+                    continue
+                cand = np.flatnonzero(inside)
+            else:
+                sel = np.flatnonzero(closer)
+                u, v = c.to_pixels_world(px[sel], py[sel], pz[sel], p[:, sel] if p is not None else None)
+                inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                if not inside.any():
+                    continue
+                cand = sel[inside]
+            u_in, v_in = u[inside], v[inside]
+            if use_occ:
                 vis = ray_visible_over_dem(
-                    dem, s.height_offset, px[ci], py[ci], pz[ci], c.centre,
+                    dem, s.height_offset, px[cand], py[cand], pz[cand], c.centre,
                     n_steps=s.occlusion_steps, tol=s.occlusion_tol,
                 )
-                cand[ci[~vis]] = False
-            best[cand], choice[cand], bu[cand], bv[cand] = d[cand], k, u[cand], v[cand]
+                if not vis.any():
+                    continue
+                cand, u_in, v_in = cand[vis], u_in[vis], v_in[vis]
+            best[cand], choice[cand], bu[cand], bv[cand] = d[cand], k, u_in, v_in
 
         # Apply manual Draw Patch polygon overrides
         for patch in s.patches:
@@ -934,9 +960,16 @@ def _ncc_shift(a: np.ndarray, b: np.ndarray, search: int):
     return i - search + di, j - search + dj, float(scores[i, j])
 
 
-def _resample_gray_bilinear(gray: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Fast 2D float32 bilinear sampler for single-channel grayscale images."""
-    rows, cols = gray.shape
+def _resample_gray_bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Fast 2D float32 bilinear grayscale sampler directly from a 2D or HxWxC image.
+
+    Linear bilinear interpolation commutes with channel averaging, so averaging
+    the gathered patch corners avoids allocating or caching full-resolution
+    float32 grayscale copies of every camera image.
+    """
+    if len(u) == 0:
+        return np.empty(0, dtype=np.float32)
+    rows, cols = img.shape[:2]
     x = u - 0.5
     y = v - 0.5
     x0 = np.floor(x).astype(np.int32)
@@ -949,10 +982,42 @@ def _resample_gray_bilinear(gray: np.ndarray, u: np.ndarray, v: np.ndarray) -> n
     y1c = np.clip(y0 + 1, 0, rows - 1)
     omx = np.float32(1.0) - fx
     omy = np.float32(1.0) - fy
-    out = (omx * omy) * gray[y0c, x0c]
-    out += (fx * omy) * gray[y0c, x1c]
-    out += (omx * fy) * gray[y1c, x0c]
-    out += (fx * fy) * gray[y1c, x1c]
+    if img.ndim == 2:
+        g = img
+    elif img.shape[2] == 1:
+        g = img[:, :, 0]
+    else:
+        rmin, rmax = int(y0c.min()), int(y1c.max()) + 1
+        cmin, cmax = int(x0c.min()), int(x1c.max()) + 1
+        if (rmax - rmin) * (cmax - cmin) <= 4 * max(len(u), 1):
+            sub = img[rmin:rmax, cmin:cmax]
+            if sub.shape[2] == 3:
+                g = (sub[:, :, 0].astype(np.float32) + sub[:, :, 1] + sub[:, :, 2]) / np.float32(3.0)
+            else:
+                g = sub.mean(axis=2, dtype=np.float32)
+            y0c = y0c - rmin
+            y1c = y1c - rmin
+            x0c = x0c - cmin
+            x1c = x1c - cmin
+        elif img.shape[2] == 3:
+            def _rgb_mean(p: np.ndarray) -> np.ndarray:
+                return (p[:, 0].astype(np.float32) + p[:, 1] + p[:, 2]) / np.float32(3.0)
+
+            out = (omx * omy) * _rgb_mean(img[y0c, x0c])
+            out += (fx * omy) * _rgb_mean(img[y0c, x1c])
+            out += (omx * fy) * _rgb_mean(img[y1c, x0c])
+            out += (fx * fy) * _rgb_mean(img[y1c, x1c])
+            return out
+        else:
+            out = (omx * omy) * img[y0c, x0c].mean(axis=-1, dtype=np.float32)
+            out += (fx * omy) * img[y0c, x1c].mean(axis=-1, dtype=np.float32)
+            out += (omx * fy) * img[y1c, x0c].mean(axis=-1, dtype=np.float32)
+            out += (fx * fy) * img[y1c, x1c].mean(axis=-1, dtype=np.float32)
+            return out
+    out = (omx * omy) * g[y0c, x0c]
+    out += (fx * omy) * g[y0c, x1c]
+    out += (omx * fy) * g[y1c, x0c]
+    out += (fx * fy) * g[y1c, x1c]
     return out
 
 
@@ -975,50 +1040,49 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
     off = (np.arange(patch) - half + 0.5) * res
     ox, oy = np.meshgrid(off, -off)
     ox_flat, oy_flat = ox.ravel(), oy.ravel()
-    # Linear bilinear interpolation commutes with channel averaging: pre-average each camera
-    # image once to float32 grayscale so per-patch resampling touches 1 channel instead of 3.
-    gray_cache: dict[int, np.ndarray] = {}
 
-    def _gray(cam_idx: int) -> np.ndarray:
-        g = gray_cache.get(cam_idx)
-        if g is None:
-            im = image(cam_idx)
-            g = im[:, :, 0].astype(np.float32, copy=False) if im.shape[2] == 1 else im.mean(axis=2, dtype=np.float32)
-            gray_cache[cam_idx] = g
-        return g
-
-    out = []
-    for k in pick:
+    # Process random candidates in batches grouped by camera pair so both images
+    # stay hot in the caller's bounded LRU cache without biasing camera coverage
+    # or keeping an unbounded full-frame grayscale cache in memory.
+    def _candidate_info(k: int) -> tuple[int, int, float, float]:
         r, c = int(rr[k]), int(cc[k])
         if across[k]:
-            a, b = int(source[r, c]) - 1, int(source[r, c + 1]) - 1
-            x0, y0 = left + (c + 1) * res, top - (r + 0.5) * res  # on the seam
-        else:
-            a, b = int(source[r, c]) - 1, int(source[r + 1, c]) - 1
-            x0, y0 = left + (c + 0.5) * res, top - (r + 1) * res
-        px = x0 + ox_flat
-        py = y0 + oy_flat
-        gz = height(px, py)
-        if not np.isfinite(gz).all():
-            continue
-        p = frames.ecef(px, py, gz) if frames is not None else None
-        grey = []
-        for cam in (a, b):
-            u, v = cams[cam].to_pixels_world(px, py, gz, p)
-            w, hh = cams[cam].cal.width, cams[cam].cal.height
-            if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
+            return int(source[r, c]) - 1, int(source[r, c + 1]) - 1, left + (c + 1) * res, top - (r + 0.5) * res
+        return int(source[r, c]) - 1, int(source[r + 1, c]) - 1, left + (c + 0.5) * res, top - (r + 1) * res
+
+    out: list[SeamPoint] = []
+    pos = 0
+    total = len(pick)
+    while pos < total and len(out) < max_points:
+        need = max_points - len(out)
+        batch_len = need if pos == 0 else min(total - pos, max(need * 2, 16))
+        batch = [_candidate_info(int(k)) for k in pick[pos:pos + batch_len]]
+        pos += batch_len
+        batch.sort(key=lambda item: (min(item[0], item[1]), max(item[0], item[1])))
+        for a, b, x0, y0 in batch:
+            px = x0 + ox_flat
+            py = y0 + oy_flat
+            gz = height(px, py)
+            if not np.isfinite(gz).all():
+                continue
+            p = frames.ecef(px, py, gz) if frames is not None else None
+            grey = []
+            for cam in (a, b):
+                u, v = cams[cam].to_pixels_world(px, py, gz, p)
+                w, hh = cams[cam].cal.width, cams[cam].cal.height
+                if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
+                    break
+                grey.append(_resample_gray_bilinear(image(cam), u, v).reshape(patch, patch))
+            if len(grey) < 2:
+                continue
+            found = _ncc_shift(grey[0], grey[1], search)
+            if found is None or found[2] < min_ncc:
+                continue
+            di, dj, score = found
+            # b's patch matches a's when shifted by (di, dj) cells: rows run south
+            out.append(SeamPoint(x0, y0, a, b, float(dj * res), float(-di * res), score))
+            if len(out) >= max_points:
                 break
-            grey.append(_resample_gray_bilinear(_gray(cam), u, v).reshape(patch, patch))
-        if len(grey) < 2:
-            continue
-        found = _ncc_shift(grey[0], grey[1], search)
-        if found is None or found[2] < min_ncc:
-            continue
-        di, dj, score = found
-        # b's patch matches a's when shifted by (di, dj) cells: rows run south
-        out.append(SeamPoint(x0, y0, a, b, float(dj * res), float(-di * res), score))
-        if len(out) >= max_points:
-            break
     return out
 
 

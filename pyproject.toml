@@ -6,6 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "mmvii-studio"
 version = "0.1.0"
 description = "Desktop front end for MMVII: project setup, image import, GCPs and map view"
+authors = [
+    { name = "Kevin Griffin", email = "117586586+KevinGriffin-new@users.noreply.github.com" },
+]
 requires-python = ">=3.10"
 license = "CECILL-B"
 license-files = ["LICENSE.md"]
@@ -46,8 +49,6 @@ version = "0.1.0"
 url = "https://github.com/KevinGriffin-new/MMVII-studio"
 license = "CECILL-B"
 license-files = ["LICENSE.md"]
-author = "Kevin Griffin"
-author_email = "117586586+KevinGriffin-new@users.noreply.github.com"
 
 [tool.briefcase.app.mmvii-studio]
 formal_name = "MMVII Studio"

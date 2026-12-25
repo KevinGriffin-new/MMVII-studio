@@ -92,7 +92,7 @@ def _stage_source_copy(repo_root: Path, dest: Path, version: str) -> Path:
     shutil.copytree(
         repo_root / "mmvii_studio",
         dest / "mmvii_studio",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store"),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "vendor"),
     )
 
     # Stamp version in the staged copy so wheel metadata matches the release tag

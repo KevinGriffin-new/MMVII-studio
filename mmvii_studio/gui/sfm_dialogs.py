@@ -184,6 +184,12 @@ class NativeAlignDialog(QDialog):
         self.cb_calib.setChecked(True)
         self.calib_edit = QLineEdit("CalibInit")
         self.rel_edit = QLineEdit("RelInit")
+        self.min_pair_points = QSpinBox()
+        self.min_pair_points.setRange(0, 2147483647)
+        self.min_pair_points.setSpecialValueText("MMVII default")
+        self.min_pair_points.setToolTip(
+            "Skip pairs below this limit during selection and orientation. Raising it can disconnect images. "
+            "Return to zero to use the installed MMVII default.")
         self.ori_edit = QLineEdit("InitGlob")
 
         self.cb_abs = QCheckBox("Run GCPAbsOri after alignment")
@@ -198,6 +204,7 @@ class NativeAlignDialog(QDialog):
         sfm_form.addRow(self.cb_calib)
         sfm_form.addRow("Calibration Ori dir:", self.calib_edit)
         sfm_form.addRow("Relative Ori dir:", self.rel_edit)
+        sfm_form.addRow("Minimum shared points per pair", self.min_pair_points)
         sfm_form.addRow("Output Global Ori dir:", self.ori_edit)
         sfm_form.addRow(self.cb_abs)
         sfm_form.addRow("GCP 3D / 2D sets:", self._pair(self.gcp3d_combo, self.gcp2d_combo))
@@ -226,6 +233,7 @@ class NativeAlignDialog(QDialog):
                 w.currentTextChanged.connect(self._refresh_state)
             else:
                 w.textChanged.connect(self._refresh_state)
+        self.min_pair_points.valueChanged.connect(self._refresh_state)
         for cb in (self.cb_calib, self.cb_abs):
             cb.toggled.connect(self._refresh_state)
         self._refresh_state()
@@ -288,6 +296,7 @@ class NativeAlignDialog(QDialog):
         return sfm.AlignConfig(
             image_pattern=self.pat_edit.text().strip() or r".*",
             tiep_dir=tiep_dir,
+            min_pair_points=self.min_pair_points.value() or None,
             calib_out=self.calib_edit.text().strip() or "CalibInit",
             rel_out=self.rel_edit.text().strip() or "RelInit",
             ori_out=self.ori_edit.text().strip() or "InitGlob",

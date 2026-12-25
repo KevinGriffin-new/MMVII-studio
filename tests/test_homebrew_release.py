@@ -148,6 +148,8 @@ def test_formula_validation_errors():
         hb.render_cask(version="0.1.0", dmg_url="https://example.com/a.dmg", dmg_sha256="short")
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS release scripts; POSIX CI runs it")
 def test_macos_signing_assets_and_release_workflow():
     import plistlib
 
@@ -216,6 +218,8 @@ def test_rtklib_formula_and_pyproject_license():
         assert proc.returncode == 0, proc.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS bundle scripts; POSIX CI runs it")
 def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
     dist = tmp_path / "dist"
     dist.mkdir()
@@ -271,6 +275,8 @@ def test_dual_arch_cask_and_macos_intel_assets(tmp_path):
     assert "build_macos_bundle.sh" in gtext
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="bash syntax check of macOS bundled-deps script; POSIX CI runs it")
 def test_allinone_ci_bundling_and_notices():
     notices = ROOT / "THIRD_PARTY_LICENSES.txt"
     assert notices.is_file()
@@ -291,6 +297,52 @@ def test_allinone_ci_bundling_and_notices():
     assert "build_bundled_deps_macos.sh" in wf_text
     assert "bundled with Studio, ready" in wf_text
     assert "vendor/rtklib/bin/rnx2rtkp" in wf_text
+
+
+def test_mmvii_pin_single_source_and_release_hardening():
+    import re
+
+    ref_file = ROOT / "packaging" / "mmvii-ref.txt"
+    assert ref_file.is_file()
+    pin = ref_file.read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", pin)
+
+    for script_name in ("build_bundled_deps_macos.sh", "build_bundled_deps_windows.sh"):
+        script = ROOT / "scripts" / script_name
+        assert script.is_file()
+        txt = script.read_text(encoding="utf-8")
+        assert "packaging/mmvii-ref.txt" in txt
+        assert pin not in txt, f"{script_name} must read packaging/mmvii-ref.txt rather than hardcode the SHA"
+        assert "|| true" not in txt.split("rev-parse HEAD")[0], f"{script_name} must fail closed on git fetch/checkout"
+        if sys.platform != "win32" and shutil.which("bash"):
+            proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr
+
+    for wf_name in ("release.yml", "probe-windows-mmvii.yml"):
+        wf_text = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        assert "packaging/mmvii-ref.txt" in wf_text
+        assert pin[:12] not in wf_text, f"{wf_name} cache keys should hash packaging/mmvii-ref.txt instead of hardcoding the SHA"
+        assert "auto-update-conda: false" in wf_text
+
+
+def test_package_wheelhouse_excludes_staged_vendor_binaries(tmp_path):
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    for fname in ("pyproject.toml", "LICENSE.md", "README.md"):
+        shutil.copy2(ROOT / fname, fake_repo / fname)
+    shutil.copytree(
+        ROOT / "mmvii_studio",
+        fake_repo / "mmvii_studio",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "vendor"),
+    )
+    # Simulate a staged Windows native engine inside mmvii_studio/vendor/
+    vendor_exe = fake_repo / "mmvii_studio" / "vendor" / "mmvii" / "bin" / "MMVII.exe"
+    vendor_exe.parent.mkdir(parents=True)
+    vendor_exe.write_bytes(b"MZ-fake-native-binary")
+
+    staged = pw._stage_source_copy(fake_repo, tmp_path / "staged", "0.2.1")
+    assert not (staged / "mmvii_studio" / "vendor").exists()
+
 
 
 

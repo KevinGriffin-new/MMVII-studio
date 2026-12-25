@@ -108,7 +108,9 @@ def test_stream_stderr_argv_spaces_and_manifest(tmp_path):
     assert manifest["status"] == "succeeded" and manifest["returncode"] == 0
     assert manifest["elapsed_s"] > 0 and manifest["provider"] == "native MMVII"
     assert manifest["cmd"][-1] == argument and manifest["cwd"] == str(cwd)
-    assert result.log_path.read_text() == result.output
+    # The captured tail and the persistent log are the same bytes on every
+    # platform; a text-mode read would translate CRLF and mask Windows output.
+    assert result.log_path.read_bytes().decode("utf-8", "replace") == result.output
     # Reusing a run directory cannot overwrite its logs or manifest.
     with pytest.raises(FileExistsError):
         job(cwd, "echo", job_dir=tmp_path / "job")
@@ -389,3 +391,100 @@ def test_timeout_preserves_subprocess_exception_contract(tmp_path):
     assert isinstance(error.value, mmvii.MMVIIError)
     assert error.value.timeout == 0.05 and error.value.cmd[0] == str(Path(sys.executable).resolve())
     assert isinstance(error.value.output, str) and error.value.stderr is None
+
+
+def test_windows_job_adopt_descendants_tracks_adopted_and_links_grandchildren():
+    import ctypes
+    from mmvii_studio._process_tree import _WindowsJob
+
+    class _FakeEntry:
+        def __init__(self):
+            self.size = 0
+            self.pid = 0
+            self.parent_pid = 0
+
+    class _FakeKernel:
+        def __init__(self):
+            self.snapshots: list[list[tuple[int, int]]] = []
+            self.opened: list[int] = []
+            self.assigned: list[int] = []
+            self.closed: list[int] = []
+            self._cur: list[tuple[int, int]] = []
+            self._idx = 0
+
+        def CreateToolhelp32Snapshot(self, flags, pid):
+            self._cur = self.snapshots.pop(0)
+            self._idx = 0
+            return 99
+
+        def Process32FirstW(self, snap, ref):
+            return self.Process32NextW(snap, ref)
+
+        def Process32NextW(self, snap, ref):
+            if self._idx >= len(self._cur):
+                return False
+            entry = ref[0]
+            entry.pid, entry.parent_pid = self._cur[self._idx]
+            self._idx += 1
+            return True
+
+        def OpenProcess(self, access, inherit, pid):
+            self.opened.append(pid)
+            return 1000 + pid
+
+        def AssignProcessToJobObject(self, job_h, proc_h):
+            self.assigned.append(proc_h - 1000)
+            return True
+
+        def WaitForSingleObject(self, h, ms):
+            return 0
+
+        def CloseHandle(self, h):
+            self.closed.append(h)
+            return True
+
+    class _FakeC:
+        @staticmethod
+        def c_void_p(v):
+            return ctypes.c_void_p(v)
+
+        @staticmethod
+        def sizeof(_):
+            return 1
+
+        @staticmethod
+        def byref(obj):
+            return [obj]
+
+    job_obj = _WindowsJob.__new__(_WindowsJob)
+    job_obj.c = _FakeC
+    job_obj.ProcessEntry = _FakeEntry
+    job_obj.k = _FakeKernel()
+    job_obj.handle = 42
+    job_obj._handles = []
+    job_obj._adopted_pids = set()
+
+    # Poll 1: root 10 -> child 20
+    job_obj.k.snapshots.append([(10, 1), (20, 10), (999, 1)])
+    assert job_obj.adopt_descendants(10) == 1
+    assert job_obj.k.opened == [20]
+    assert job_obj._adopted_pids == {20}
+
+    # Poll 2: child 20 still live -> must not re-open/re-assign 20
+    job_obj.k.snapshots.append([(10, 1), (20, 10)])
+    assert job_obj.adopt_descendants(10) == 0
+    assert job_obj.k.opened == [20]
+
+    # Poll 3: intermediate 20 exited (still handle-pinned in _handles), grandchild 30 spawned by 20
+    job_obj.k.snapshots.append([(10, 1), (30, 20)])
+    assert job_obj.adopt_descendants(10) == 1
+    assert job_obj.k.opened == [20, 30]
+    assert job_obj._adopted_pids == {20, 30}
+
+    # close_tree adopts final snapshot and releases handles + _adopted_pids
+    job_obj.k.snapshots.append([(10, 1)])
+    job_obj.close_tree(10, wait_s=0.1)
+    assert job_obj._handles == []
+    assert job_obj._adopted_pids == set()
+    assert 42 in job_obj.k.closed and 1020 in job_obj.k.closed and 1030 in job_obj.k.closed
+
