@@ -7,6 +7,7 @@ worker thread; cancellation is a threading.Event and callbacks run on that threa
 from __future__ import annotations
 
 import codecs
+from collections import deque
 import json
 import os
 import re
@@ -177,10 +178,14 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
     manifest = {"schema_version": 1, "provider": "native MMVII", "cwd": str(cwd),
                 "started_at": datetime.now(timezone.utc).isoformat(), "status": "running",
                 "cmd": cmd, "log": log_path.name, "outputs": [], "returncode": None}
-    output, total = "", 0
+    tail: deque[str] = deque()
+    tail_len, total = 0, 0
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     proc, tree = None, None
     outputs = ()
+
+    def tail_text() -> str:
+        return "".join(tail)
 
     def output_path(path):
         path = Path(path)
@@ -195,22 +200,37 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
             pending.replace(manifest_path)
 
     def consume(reader, *, final=False, notify=True):
-        nonlocal output, total
+        nonlocal tail_len, total
         # Bound work per iteration so output cannot starve cancellation/timeouts.
         data = reader.read(65536)
         text = decoder.decode(data, final=final and not data)
         if text:
             total += len(text)
-            output = (output + text)[-_OUTPUT_LIMIT:]
+            if len(text) >= _OUTPUT_LIMIT:
+                tail.clear()
+                tail.append(text[-_OUTPUT_LIMIT:])
+                tail_len = _OUTPUT_LIMIT
+            else:
+                tail.append(text)
+                tail_len += len(text)
+                while tail_len > _OUTPUT_LIMIT:
+                    excess = tail_len - _OUTPUT_LIMIT
+                    head = tail[0]
+                    if len(head) <= excess:
+                        tail.popleft()
+                        tail_len -= len(head)
+                    else:
+                        tail[0] = head[excess:]
+                        tail_len -= excess
             if notify and on_log:
                 on_log(text)
         return bool(data)
 
     def check_stop():
         if cancel.is_set():
-            raise MMVIICancelled(cmd, output, reason="cancelled")
+            raise MMVIICancelled(cmd, tail_text(), reason="cancelled")
         if timeout is not None and time.monotonic() - start >= timeout:
-            raise MMVIITimeout(cmd, output, timeout)
+            raise MMVIITimeout(cmd, tail_text(), timeout)
 
     try:
         record()
@@ -269,20 +289,20 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
                         check_stop()
             check_stop()
             if proc.returncode != 0:
-                raise MMVIIError(cmd, output, reason=f"exited with code {proc.returncode}",
+                raise MMVIIError(cmd, tail_text(), reason=f"exited with code {proc.returncode}",
                                  returncode=proc.returncode)
         for path in outputs:
             if not path.is_file() or not path.stat().st_size or _signature(path) == before[path]:
-                raise MMVIIError(cmd, output, reason=f"output missing, empty or unchanged: {path}")
+                raise MMVIIError(cmd, tail_text(), reason=f"output missing, empty or unchanged: {path}")
         if validate_outputs:
             validated = tuple(output_path(p) for p in validate_outputs())
             if any(not p.is_file() or not p.stat().st_size for p in validated):
-                raise MMVIIError(cmd, output, reason="invalid validated output files")
+                raise MMVIIError(cmd, tail_text(), reason="invalid validated output files")
             outputs += validated
         check_stop()
         manifest["outputs"] = [str(p) for p in outputs]
         manifest["status"] = "succeeded"
-        return JobResult(cmd, output, proc.returncode, time.monotonic() - start,
+        return JobResult(cmd, tail_text(), proc.returncode, time.monotonic() - start,
                          log_path if not temp else None, manifest_path if not temp else None,
                          outputs, total > _OUTPUT_LIMIT)
     except BaseException as e:
@@ -290,7 +310,7 @@ def run_job(args: Sequence[str], cwd: Path, timeout: float | None = 600, *,
                               "timed_out" if isinstance(e, MMVIITimeout) else "failed")
         manifest["error"] = f"{type(e).__name__}: {e}"
         if isinstance(e, MMVIIError):
-            e.output = output
+            e.output = tail_text()
         raise
     finally:
         try:

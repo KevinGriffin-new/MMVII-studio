@@ -2,31 +2,31 @@
 # Build (or restore from cache) IGN MMVII on Windows (MSVC + conda-forge PROJ/GDAL) and
 # stage it into mmvii_studio/vendor/mmvii/ with co-located DLLs for a self-sufficient MSI.
 #
-# Mirrors build_bundled_deps_macos.sh: same pinned fork revision, same reduced
-# configuration (-DvMMVII_BUILD=OFF, MMV1 compatibility library left off by its
+# Mirrors build_bundled_deps_macos.sh: same pinned fork revision (packaging/mmvii-ref.txt),
+# same reduced configuration (-DvMMVII_BUILD=OFF, MMV1 compatibility library left off by its
 # CMake default) so no Qt and no private libelise token are needed. Differences
 # imposed by the platform: no dylib relocation (DLLs next to MMVII.exe resolve
 # from its own folder), a Bench run guards the cache, and RTKLIB stays unbuilt
 # (optional; the macOS bundle carries it, a Windows follow-up can add it).
 #
-# Intended for GitHub Actions `windows-latest` release builds. Requires a
-# conda-forge environment with proj and gdal (setup-miniconda + conda install)
-# and runs under `bash -l` so $CONDA_PREFIX is set.
+# Intended for GitHub Actions `windows-latest` release builds. A conda-forge
+# environment with proj and gdal (setup-miniconda + conda install under `bash -l`)
+# is required only on a cache miss; cache hits skip conda completely.
 #
 # Usage:
 #   scripts/build_bundled_deps_windows.sh \
 #     [--cache-dir ~/.cache/mmvii-ci] \
 #     [--mmvii-repo https://github.com/KevinGriffin-new/MMVII.git] \
-#     [--mmvii-ref d840dedb9efa5365660f2404f635d3726bdcc269]
+#     [--mmvii-ref <sha>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python)}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python || command -v python3)}"
 
 CACHE_DIR="${HOME}/.cache/mmvii-ci"
 MMVII_REPO="https://github.com/KevinGriffin-new/MMVII.git"
-MMVII_REF="d840dedb9efa5365660f2404f635d3726bdcc269"
+MMVII_REF="$(tr -d '[:space:]' < "$REPO_ROOT/packaging/mmvii-ref.txt")"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -34,7 +34,7 @@ while [ "$#" -gt 0 ]; do
     --mmvii-repo) MMVII_REPO="$2"; shift 2 ;;
     --mmvii-ref) MMVII_REF="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,17p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -44,33 +44,44 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$MMVII_REF" ]; then
+  echo "MMVII_REF is empty (check packaging/mmvii-ref.txt or --mmvii-ref)" >&2
+  exit 2
+fi
+
 MMVII_CACHE="$CACHE_DIR/mmvii-${MMVII_REF:0:12}-win64"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
-
-CONDA_PREFIX="${CONDA_PREFIX:-}"
-if [ -z "$CONDA_PREFIX" ]; then
-  echo "build_bundled_deps_windows.sh needs a conda environment (run under: bash -l)" >&2
-  exit 2
-fi
-CONDA_LIB="$(cygpath -m "$CONDA_PREFIX")/Library"
 
 # ── 1. Build or restore IGN MMVII ───────────────────────────────────────────
 if [ -f "$MMVII_CACHE/bin/MMVII.exe" ] && [ -d "$MMVII_CACHE/MMVII-RessourceDir" ]; then
   echo "==> Using cached MMVII: $MMVII_CACHE"
 else
+  CONDA_PREFIX="${CONDA_PREFIX:-}"
+  if [ -z "$CONDA_PREFIX" ]; then
+    echo "build_bundled_deps_windows.sh needs a conda environment on cache miss (run under: bash -l)" >&2
+    exit 2
+  fi
+  CONDA_LIB="$(cygpath -m "$CONDA_PREFIX")/Library"
+
   echo "==> Building MMVII (${MMVII_REF:0:12}) for win64"
   MMVII_SRC="$WORK_DIR/MMVII"
-  git clone --depth 1 "$MMVII_REPO" "$MMVII_SRC"
-  if [ -n "$MMVII_REF" ]; then
-    git -C "$MMVII_SRC" fetch --depth 1 origin "$MMVII_REF" || true
-    git -C "$MMVII_SRC" checkout "$MMVII_REF" || true
+  git init -q "$MMVII_SRC"
+  git -C "$MMVII_SRC" remote add origin "$MMVII_REPO"
+  git -C "$MMVII_SRC" fetch --depth 1 --filter=blob:none origin "$MMVII_REF"
+  git -C "$MMVII_SRC" checkout --detach FETCH_HEAD
+  ACTUAL_REF="$(git -C "$MMVII_SRC" rev-parse HEAD)"
+  if [[ "$MMVII_REF" =~ ^[0-9a-f]{40}$ ]] && [ "$ACTUAL_REF" != "$MMVII_REF" ]; then
+    echo "Expected MMVII ref $MMVII_REF, checked out $ACTUAL_REF" >&2
+    exit 1
   fi
 
   # Default generator on windows-latest is Visual Studio (multi-config); CMake
-  # locates MSVC itself, so no cl on PATH is required.
+  # locates MSVC itself, so no cl on PATH is required. /MP enables parallel
+  # cl.exe compilation across translation units inside each target.
   cmake -S "$MMVII_SRC" -B "$MMVII_SRC/build" \
     -DCMAKE_PREFIX_PATH="$CONDA_LIB" \
+    -DCMAKE_CXX_FLAGS="/MP" \
     -DvMMVII_BUILD=OFF
 
   NCPU="${NUMBER_OF_PROCESSORS:-4}"
@@ -95,13 +106,15 @@ else
              libssh2 libssl-3-x64 libwebp libxml2 lz4 pcre2-8 psl proj_9 snappy spatialite \
              sqlite3 tiff xerces-c zlib zstd \
              msvcp140 vcomp140 vcruntime140 vcruntime140_1; do
-    for f in "$CONDA_LIB/bin/${dll}.dll" "$CONDA_LIB/bin/${dll}"*.dll; do
+    for f in "$CONDA_LIB/bin/${dll}"*.dll; do
       [ -f "$f" ] && cp -a "$f" "$MMVII_CACHE/bin/"
     done
   done
 
   # A Bench run guards the cache: nothing unverified is ever staged or reused.
   PROJ_DATA="$CONDA_LIB/share/proj" "$MMVII_CACHE/bin/MMVII.exe" Bench 1
+  # MMVII-TestDir is only needed during Bench and is never staged into vendor/.
+  rm -rf "$MMVII_CACHE/MMVII-TestDir"
 fi
 
 # ── 2. Stage into mmvii_studio/vendor/ ──────────────────────────────────────

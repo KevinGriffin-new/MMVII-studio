@@ -324,3 +324,23 @@ def test_mmvii_run_job_propagates_proj_data(tmp_path, monkeypatch):
     assert "PROJ_DATA=/" in res.output
     assert "PROJ_LIB=/" in res.output
 
+
+def test_stage_mmvii_bundle_preserves_prerelocated_lib_when_no_relocate(tmp_path):
+    src_root = tmp_path / "cached_relocated"
+    _make_fake_mmvii_tree(src_root, with_resources=True, with_lib=False)
+    lib_dir = src_root / "lib"
+    lib_dir.mkdir()
+    real_lib = lib_dir / "libproj.25.9.dylib"
+    real_lib.write_bytes(b"fake-relocated-dylib")
+    if os.name != "nt":
+        (lib_dir / "libproj.25.dylib").symlink_to(real_lib.name)
+
+    dest = tmp_path / "vendor_mmvii"
+    staged_exe, health = env_discovery.stage_mmvii_bundle(src_root, dest_dir=dest, relocate_dylibs=False)
+    assert staged_exe.is_file() and health.complete
+    assert (dest / "lib" / "libproj.25.9.dylib").read_bytes() == b"fake-relocated-dylib"
+    if os.name != "nt":
+        link = dest / "lib" / "libproj.25.dylib"
+        assert link.is_symlink() and os.readlink(link) == real_lib.name
+
+

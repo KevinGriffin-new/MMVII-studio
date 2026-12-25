@@ -99,6 +99,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Upgrade pip and build tools
         run: |
@@ -130,6 +131,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Stamp release version into checkout for Briefcase build
         env:
@@ -147,18 +149,20 @@ jobs:
               p.write_text(re.sub(pat, rep, txt), encoding="utf-8")
           PY
 
+      - name: Cache compiled & relocated MMVII + RTKLIB bundles (arm64)
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-macos-arm64-${{ hashFiles('packaging/mmvii-ref.txt', 'scripts/build_bundled_deps_macos.sh', 'scripts/bundle_mmvii.py') }}
+
       - name: Install MMVII & RTKLIB build dependencies (Homebrew)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install cmake ninja ccache proj gdal xerces-c libomp
-
-      - name: Cache compiled MMVII & RTKLIB binaries (arm64)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/mmvii-ci
-          key: mmvii-deps-macos-arm64-d840dedb9efa-rtklib-2.5.1
 
       - name: Build & bundle relocatable MMVII + RTKLIB into Studio
         run: |
@@ -231,11 +235,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mmvii-ci
-          key: mmvii-deps-windows-amd64-d840dedb9efa
+          key: mmvii-deps-windows-amd64-${{ hashFiles('packaging/mmvii-ref.txt', 'scripts/build_bundled_deps_windows.sh') }}
 
       - uses: conda-incubator/setup-miniconda@v4
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         with:
-          auto-update-conda: true
+          auto-update-conda: false
           conda-remove-defaults: true
 
       - name: Install PROJ and GDAL for the native build (conda-forge)
@@ -469,6 +474,11 @@ jobs:
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
         run: |
+          cat \
+            "dist/windows/MMVII-Studio-${VER}-windows-x64.msi.sha256" \
+            "dist/homebrew/mmvii-studio-${VER}-windows-x86_64.tar.gz.sha256" \
+            >> dist/homebrew/SHA256SUMS.txt
+
           cat > release-notes.md <<EOF
           ## MMVII Studio ${TAG}
 
@@ -493,8 +503,6 @@ jobs:
           ### Checksums
           \`\`\`text
           $(cat dist/homebrew/SHA256SUMS.txt)
-          $(cat dist/windows/MMVII-Studio-${VER}-windows-x64.msi.sha256)
-          $(cat dist/homebrew/mmvii-studio-${VER}-windows-x86_64.tar.gz.sha256)
           \`\`\`
           EOF
 

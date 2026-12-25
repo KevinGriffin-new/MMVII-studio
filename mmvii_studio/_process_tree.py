@@ -131,7 +131,6 @@ class _WindowsJob:
             "OpenThread": ([w.DWORD, w.BOOL, w.DWORD], w.HANDLE),
             "ResumeThread": ([w.HANDLE], w.DWORD),
             "WaitForSingleObject": ([w.HANDLE, w.DWORD], w.DWORD),
-            "TerminateProcess": ([w.HANDLE, w.UINT], w.BOOL),
             "CloseHandle": ([w.HANDLE], w.BOOL),
         }
         for name, (args, restype) in prototypes.items():
@@ -141,6 +140,7 @@ class _WindowsJob:
         if not self.handle:
             raise c.WinError(c.get_last_error())
         self._handles = []
+        self._adopted_pids: set[int] = set()
         limits = ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not self.k.SetInformationJobObject(self.handle, 9, c.byref(limits), c.sizeof(limits)):
@@ -186,10 +186,11 @@ class _WindowsJob:
 
         Traverses Win32 parent links from the process we launched, including
         launcher hops, so descendants land in the job even when the host lets
-        children silently break away. A snapshot pid is live by construction
-        and cannot be reused within the microseconds to assignment, so this
-        never adopts an unrelated process. Processes that cannot be opened are
-        skipped, never guessed from the image name.
+        children silently break away. Because open handles in ``_handles`` pin
+        adopted PIDs against kernel reuse until ``close_tree()``, seeding the
+        walk with ``_adopted_pids`` also links late grandchildren whose parent
+        exited between polls while skipping redundant re-assignments. Processes
+        that cannot be opened are skipped, never guessed from the image name.
         """
         if not self.handle:
             return 0
@@ -205,7 +206,7 @@ class _WindowsJob:
             parents[entry.pid] = entry.parent_pid
             more = k.Process32NextW(snapshot, self.c.byref(entry))
         k.CloseHandle(snapshot)
-        todo = [int(root_pid)]
+        todo = [int(root_pid), *self._adopted_pids]
         seen = set(todo)
         adopted = 0
         while todo:
@@ -215,11 +216,14 @@ class _WindowsJob:
                     continue
                 seen.add(pid)
                 todo.append(pid)
+                if pid in self._adopted_pids:
+                    continue
                 process = k.OpenProcess(0x0100 | 0x0001 | 0x00100000, False, pid)  # SET_QUOTA | TERMINATE | SYNCHRONIZE
                 if not process:
                     continue  # already gone, or not ours to touch
                 if k.AssignProcessToJobObject(self.handle, process):
                     adopted += 1
+                    self._adopted_pids.add(pid)
                     self._handles.append(process)
                 else:
                     k.CloseHandle(process)
@@ -241,6 +245,7 @@ class _WindowsJob:
         for process in self._handles:
             self.k.CloseHandle(process)
         self._handles = []
+        self._adopted_pids.clear()
 
     def close(self):
         if self.handle:
