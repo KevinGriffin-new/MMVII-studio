@@ -45,8 +45,8 @@ def stereo_pair(root, first, second, cal):
     k[:2] /= 4
     # Fraser's first tangential coefficient acts along X, OpenCV's along Y.
     distortion = np.array([cal.k1, cal.k2, cal.p2, cal.p1, cal.k3])
-    rotation = second.rot.T @ first.rot
-    translation = second.rot.T @ (np.array(first.center) - second.center)
+    rotation = np.ascontiguousarray(second.rot.T @ first.rot, dtype=np.float64)
+    translation = np.ascontiguousarray(second.rot.T @ (np.array(first.center) - second.center), dtype=np.float64).reshape(3, 1)
     r1, r2, p1, p2, q, *_ = cv.stereoRectify(
         k, distortion, k, distortion, size, rotation, translation, flags=cv.CALIB_ZERO_DISPARITY, alpha=0)
     vertical = abs(p2[1, 3]) > abs(p2[0, 3])
