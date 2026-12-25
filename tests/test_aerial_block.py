@@ -36,8 +36,76 @@ def test_profile_preserves_failure_and_stops_before_products(tmp_path):
     assert list(report) == ["sparse"]
     assert report["sparse"]["exit_code"] == result.returncode
     assert report["sparse"]["seconds"] > 0
+    assert any(s["name"] == "prepare" for s in report["sparse"]["sub_stages"])
     if sys.platform.startswith(("linux", "darwin")):
         assert report["sparse"]["python_peak_mib"] > 0
+    summary = json.loads((out / "profile_summary.json").read_text())
+    assert summary["repeats"] == 1
+    assert summary["machine"]["cpu_count"] >= 1
+    assert "Whole-stage summary" in (out / "stage_table.md").read_text()
+
+
+def test_stage_recorder_exclusive_peak_attribution_and_repeats(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from scripts import profile_aerial as prof
+
+    # Simulate monotonically increasing ru_maxrss to verify exclusive parent/child deltas:
+    # orthorectify starts at 1000 MiB, allocates +400 MiB itself (to 1400),
+    # then ortho_seam_mismatch jumps +3200 MiB (to 4600), then write_geotiff adds +50 MiB (to 4650).
+    peaks = iter([
+        {"python_peak_mib": 1000.0, "child_peak_mib": 0.0},  # enter orthorectify
+        {"python_peak_mib": 1400.0, "child_peak_mib": 0.0},  # enter ortho_seam_mismatch
+        {"python_peak_mib": 4600.0, "child_peak_mib": 0.0},  # exit ortho_seam_mismatch
+        {"python_peak_mib": 4600.0, "child_peak_mib": 0.0},  # enter ortho_write_geotiff
+        {"python_peak_mib": 4650.0, "child_peak_mib": 0.0},  # exit ortho_write_geotiff
+        {"python_peak_mib": 4650.0, "child_peak_mib": 0.0},  # exit orthorectify
+    ])
+    monkeypatch.setattr(prof, "_peak_rss_mib", lambda: next(peaks))
+    monkeypatch.setattr(prof, "_current_rss_mib", lambda: 1000.0)
+
+    rec = prof.StageRecorder()
+
+    def seam():
+        return "seams"
+
+    def write_tif():
+        return "tif"
+
+    def ortho_parent():
+        rec.record_call("ortho_seam_mismatch", seam)
+        rec.record_call("ortho_write_geotiff", write_tif)
+
+    rec.record_call("orthorectify", ortho_parent)
+    subs = {s["name"]: s for s in rec.to_list()}
+    assert subs["orthorectify"]["python_peak_delta_mib"] == pytest.approx(3650.0)
+    assert subs["orthorectify"]["python_peak_self_delta_mib"] == pytest.approx(400.0)
+    assert subs["ortho_seam_mismatch"]["parent"] == "orthorectify"
+    assert subs["ortho_seam_mismatch"]["python_peak_self_delta_mib"] == pytest.approx(3200.0)
+    assert subs["ortho_write_geotiff"]["python_peak_self_delta_mib"] == pytest.approx(50.0)
+    assert prof._dominant_peak_driver(rec.to_list())["name"] == "ortho_seam_mismatch"
+
+    # Aggregation across 3 repeats keeps medians and min/max spread
+    runs = [
+        {"seconds": s, "exit_code": 0, "python_peak_mib": pk, "child_peak_mib": 100.0,
+         "sub_stages": [
+             {"name": "stereo_pair", "calls": 29, "seconds": s * 0.4, "python_peak_self_delta_mib": 200.0},
+             {"name": "ortho_seam_mismatch", "parent": "orthorectify", "calls": 1, "seconds": s * 0.2,
+              "python_peak_self_delta_mib": pk - 1000.0},
+         ]}
+        for s, pk in ((75.0, 4600.0), (77.0, 4700.0), (76.0, 4650.0))
+    ]
+    agg = prof._aggregate_runs(runs)
+    assert agg["repeats"] == 3
+    assert agg["seconds"] == 76.0
+    assert (agg["seconds_min"], agg["seconds_max"]) == (75.0, 77.0)
+    assert agg["python_peak_mib"] == 4650.0
+    assert agg["dominant_python_peak_stage"] == "ortho_seam_mismatch"
+    md = prof.format_stage_table({"products": agg}, {"platform": "test-os", "cpu_count": 6, "python": "3.12"}, 3)
+    assert "ortho_seam_mismatch" in md
+    assert "75.000–77.000" in md
+
+    assert prof._mmvii_step_label(["OriBundleAdj", ".*", "InitGlob", "Constrained"]) == "mmvii:OriBundleAdj:Constrained"
+    assert prof._mmvii_step_label(["OriPoseEstimRelAllPairs", "RelInit"]) == "mmvii:OriPoseEstimRelAllPairs"
 
 
 def test_native_disparity_uses_principal_point_offset(monkeypatch, tmp_path):
