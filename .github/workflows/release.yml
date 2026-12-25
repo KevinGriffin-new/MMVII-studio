@@ -226,6 +226,32 @@ jobs:
           pip install -e ".[test]"
           pytest -q tests
 
+      - name: Restore cached MMVII engine (win64)
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mmvii-ci
+          key: mmvii-deps-windows-amd64-d840dedb9efa
+
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          auto-update-conda: true
+          conda-remove-defaults: true
+
+      - name: Install PROJ and GDAL for the native build (conda-forge)
+        # Only a cache miss needs the conda toolchain contents (~5-10 min);
+        # a restored engine skips straight to staging.
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        shell: bash -l {0}
+        run: conda install -c conda-forge -q -y proj gdal
+
+      - name: Build or restore MMVII and stage it into vendor/
+        # Fresh builds are Bench-gated by the script; the staged tree lands in
+        # mmvii_studio/vendor/mmvii, which Briefcase packages with the app so
+        # the MSI installs Studio with a working bundled engine (macOS parity).
+        shell: bash -l {0}
+        run: scripts/build_bundled_deps_windows.sh
+
       - name: Stamp release version into checkout for Briefcase build
         shell: bash
         env:
@@ -259,7 +285,7 @@ jobs:
         run: |
           $out = & "build/mmvii-studio/windows/app/src/MMVII Studio.exe" --doctor 2>&1 | Out-String
           Write-Output $out
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch "MMVII Studio environment \(Windows") { exit 1 }
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch "MMVII Studio environment \(Windows" -or $out -notmatch "bundled with Studio, ready") { exit 1 }
 
       - name: Package offline Windows wheelhouse
         shell: bash
