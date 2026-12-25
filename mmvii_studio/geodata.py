@@ -174,7 +174,11 @@ def write_geotiff(path: Path, data: np.ndarray, extent: tuple[float, float, floa
     rgb = n == 3 and data.dtype == np.uint8
     if alpha is not None:
         top_value = np.iinfo(data.dtype).max if np.issubdtype(data.dtype, np.integer) else 1
-        data = np.dstack([data, np.where(alpha, top_value, 0).astype(data.dtype)])
+        rgba = np.empty((rows, cols, n + 1), dtype=data.dtype)
+        rgba[:, :, :n] = data
+        rgba[:, :, n] = 0
+        rgba[:, :, n][np.asarray(alpha, dtype=bool)] = top_value
+        data = rgba
     left, right, bottom, top = extent
     keys = [1, 1, 0, 0]
     entries = [(1024, 0, 1, 2 if geographic else 1), (1025, 0, 1, 1)]  # model type, PixelIsArea
@@ -347,14 +351,19 @@ def write_ply(path: Path, xyz: np.ndarray, props=None):
     rev = {v: k for k, v in _PLY_TYPES.items() if k in ("char", "uchar", "short", "ushort", "int", "uint",
                                                           "float", "double")}
     types = ["f8"] * 3 + [a.dtype.str[1:] for _, a in props]
-    v = np.zeros(len(xyz), dtype=np.dtype([(f"c{i}", "<" + t) for i, t in enumerate(types)]))
-    for i, (_, a) in enumerate(cols):
-        v[f"c{i}"] = a
-    head = ["ply", "format binary_little_endian 1.0", f"element vertex {len(xyz)}"]
+    n = len(xyz)
+    rec_dtype = np.dtype([(f"c{i}", "<" + t) for i, t in enumerate(types)])
+    head = ["ply", "format binary_little_endian 1.0", f"element vertex {n}"]
     head += [f"property {rev[t]} {k}" for (k, _), t in zip(cols, types)] + ["end_header"]
+    chunk_size = 262_144
     with open(path, "wb") as f:
         f.write(("\n".join(head) + "\n").encode())
-        f.write(v.tobytes())
+        for start in range(0, n, chunk_size):
+            stop = min(start + chunk_size, n)
+            v = np.empty(stop - start, dtype=rec_dtype)
+            for i, (_, a) in enumerate(cols):
+                v[f"c{i}"] = a[start:stop]
+            f.write(memoryview(v))
 
 
 def cloud_colours(pc: PointCloud, bands: list[str]) -> tuple[np.ndarray, str]:

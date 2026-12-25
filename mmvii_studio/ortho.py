@@ -16,8 +16,13 @@ the Products tab, source_<dem>.tif (which image each cell came from, 0 = none) a
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
+import os
+import sys
+import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -474,6 +479,146 @@ class OrthoSettings:
     spectral_indices: tuple[str, ...] = ()  # e.g. ("NDVI", "NDRE", "GNDVI") or "Name=expr"
     projection_plane: str = "top_xy"  # "top_xy" (standard DEM/nadir) or "front_xz"/"back_xz"/"right_yz"/"left_yz"/"best_fit"
     cloud_ply: Path | None = None  # Optional 3D PLY cloud for relief-corrected vertical/planar facade ortho
+    workers: int = 0  # 0 = conservative auto, 1 = serial, >1 = explicit worker count
+
+
+def default_ortho_workers() -> int:
+    """Conservative default worker count bounding simultaneous decoded-image memory."""
+    return max(1, min(6, os.cpu_count() or 1))
+
+
+def _can_spawn_pool() -> bool:
+    """Return True when the current __main__ module can safely be imported by spawned workers."""
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    return bool(main_file and Path(main_file).is_file())
+
+
+def _probe_image_format(path: Path) -> tuple[int, np.dtype, int]:
+    """Return ``(bands, dtype, approx_nbytes)`` without decoding full JPEG/PNG pixel buffers."""
+    if path.suffix.lower() in (".tif", ".tiff"):
+        import tifffile
+        with tifffile.TiffFile(path) as tif:
+            page = tif.pages[0]
+            shape = page.shape
+            dtype = np.dtype(page.dtype)
+            if len(shape) == 2:
+                rows, cols, bands = shape[0], shape[1], 1
+            elif len(shape) == 3 and shape[0] < 8 and shape[2] > 8:
+                bands, rows, cols = shape[0], shape[1], shape[2]
+            else:
+                rows, cols, bands = shape[0], shape[1], shape[2]
+            return int(bands), dtype, int(rows) * int(cols) * int(bands) * dtype.itemsize
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+        mode = im.mode
+    if mode == "L":
+        bands, dtype = 1, np.dtype(np.uint8)
+    elif mode == "I;16":
+        bands, dtype = 1, np.dtype(np.uint16)
+    elif mode == "I":
+        bands, dtype = 1, np.dtype(np.int32)
+    elif mode == "F":
+        bands, dtype = 1, np.dtype(np.float32)
+    else:
+        bands, dtype = 3, np.dtype(np.uint8)
+    return bands, dtype, int(w) * int(h) * bands * dtype.itemsize
+
+
+_ORTHO_WORKER_CTX: dict = {}
+
+
+def _init_ortho_worker(
+    dem_path: str | None,
+    height_offset: float,
+    ground: float,
+    crs_wkt: str | None,
+    left: float,
+    top: float,
+    res_out: float,
+    resampling: str,
+    dtype_str: str,
+    bands: int,
+    patch_size: int,
+) -> None:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENCV_NUM_THREADS", "1")
+    dem = geodata.read_geotiff(Path(dem_path), geodata.DEM_NODATA, max_pixels=DEM_MAX_PIXELS) if dem_path else None
+    frames = LocalFrames(CRS.from_wkt(crs_wkt)) if crs_wkt else None
+    _ORTHO_WORKER_CTX.clear()
+    _ORTHO_WORKER_CTX.update(
+        dem=dem,
+        height_offset=height_offset,
+        ground=ground,
+        frames=frames,
+        left=left,
+        top=top,
+        res_out=res_out,
+        resampling=resampling,
+        dtype=np.dtype(dtype_str),
+        bands=bands,
+        patch_size=patch_size,
+    )
+
+
+def _resample_camera_from_ctx(
+    ctx: dict,
+    k: int,
+    cam: PosedCamera,
+    r0: int,
+    r1: int,
+    c0: int,
+    c1: int,
+    mask_packed: np.ndarray | None,
+    n_mask_bits: int,
+    seam_reqs: list[tuple[int, int, np.ndarray, np.ndarray]],
+):
+    bands: int = ctx["bands"]
+    dtype: np.dtype = ctx["dtype"]
+    img = read_image(cam.path)
+    if img.shape[2] != bands:
+        raise OrthoError(f"{cam.path.name} has {img.shape[2]} bands, expected {bands}")
+    img = img.astype(dtype, copy=False)
+
+    vals: np.ndarray | None = None
+    if mask_packed is not None and n_mask_bits > 0:
+        mask = np.unpackbits(mask_packed, count=n_mask_bits).reshape(r1 - r0, c1 - c0).astype(bool)
+        rr_l, cc_l = np.nonzero(mask)
+        n_pix = len(rr_l)
+        vals = np.empty((n_pix, bands), dtype=dtype)
+        dem = ctx["dem"]
+        height_offset = ctx["height_offset"]
+        ground = ctx["ground"]
+        frames = ctx["frames"]
+        left = ctx["left"]
+        top = ctx["top"]
+        res_out = ctx["res_out"]
+        resampling = ctx["resampling"]
+        chunk = 262_144
+        for s0 in range(0, n_pix, chunk):
+            s1 = min(s0 + chunk, n_pix)
+            rr = r0 + rr_l[s0:s1]
+            cc = c0 + cc_l[s0:s1]
+            px = left + (cc + 0.5) * res_out
+            py = top - (rr + 0.5) * res_out
+            pz = dem.sample(px, py) + height_offset if dem is not None else np.full(len(px), ground)
+            p = frames.ecef(px, py, pz) if frames is not None else None
+            u, v = cam.to_pixels_world(px, py, pz, p)
+            vals[s0:s1] = _to_dtype(resample(img, u, v, resampling), dtype)
+
+    patch_size: int = ctx["patch_size"]
+    seam_out: list[tuple[int, int, np.ndarray]] = []
+    for pick_idx, slot, u_s, v_s in seam_reqs:
+        seam_out.append((pick_idx, slot, _resample_gray_bilinear(img, u_s, v_s).reshape(patch_size, patch_size)))
+    del img
+    return k, r0, r1, c0, c1, vals, seam_out
+
+
+def _ortho_camera_worker(task):
+    return _resample_camera_from_ctx(_ORTHO_WORKER_CTX, *task)
 
 
 def _slug(label: str) -> str:
@@ -587,17 +732,23 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     extra_tag = f" [{', '.join(mode_tags)}]" if mode_tags else ""
     log(f"Ortho grid {cols} × {rows} at {res_out:g} ({s.resampling}){extra_tag}, {len(cams)} images")
 
-    first = read_image(cams[0].path)
-    bands, dtype = first.shape[2], first.dtype
+    bands, dtype, first_nbytes = _probe_image_format(cams[0].path)
     ortho = np.zeros((rows, cols, bands), dtype)
     source = np.zeros((rows, cols), np.uint16)
-    cache: OrderedDict[int, np.ndarray] = OrderedDict({0: first})
+    cache: OrderedDict[int, np.ndarray] = OrderedDict()
+    eff_workers = default_ortho_workers() if s.workers <= 0 else int(s.workers)
+    use_two_pass = (
+        s.workers > 1
+        or len(cams) > 8
+        or int(first_nbytes) * len(cams) > 32 * 1024 * 1024
+    )
+    max_cache = 4 if use_two_pass else 12
 
     def image(k: int) -> np.ndarray:
         if k in cache:
             cache.move_to_end(k)
             return cache[k]
-        if len(cache) >= 12:
+        if len(cache) >= max_cache:
             cache.popitem(last=False)
         a = read_image(cams[k].path)
         if a.shape[2] != bands:
@@ -605,106 +756,356 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
         cache[k] = a.astype(dtype, copy=False)
         return cache[k]
 
+    def height(gx, gy):
+        return dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(np.shape(gx), ground)
+
     cam_index_by_name = {c.name: i for i, c in enumerate(cams)}
     tiles = [(r0, c0) for r0 in range(0, rows, TILE) for c0 in range(0, cols, TILE)]
     centres = np.array([c.centre[:2] for c in cams])
     use_occ = bool(s.occlusion_check and dem is not None)
+    precomputed_seams: dict[tuple[int, int], np.ndarray] | None = None
+    seam_candidates: list[tuple[int, int, float, float]] | None = None
 
-    for t, (r0, c0) in enumerate(tiles):
-        if cancelled and cancelled():
-            raise OrthoError("Cancelled")
-        if len(tiles) > 1 and t % max(1, len(tiles) // 10) == 0:
-            log(f"Orthorectify {100 * t // len(tiles)}%")
-        r1, c1 = min(r0 + TILE, rows), min(c0 + TILE, cols)
-        x = left + (np.arange(c0, c1) + 0.5) * res_out
-        y = top - (np.arange(r0, r1) + 0.5) * res_out
-        gx, gy = np.meshgrid(x, y)
-        gx, gy = gx.ravel(), gy.ravel()
-        z = dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(gx.shape, ground)
-        ok = np.isfinite(z)
-        if not ok.any():
-            continue
-        idx = np.flatnonzero(ok)
-        px, py, pz = gx[idx], gy[idx], z[idx]
-        p = frames.ecef(px, py, pz) if frames is not None else None
-        best = np.full(len(idx), np.inf)
-        choice = np.full(len(idx), -1)
-        bu, bv = np.zeros(len(idx)), np.zeros(len(idx))
-        tb = (x[0], x[-1], y[-1], y[0])
-        tx, ty = 0.5 * (tb[0] + tb[1]), 0.5 * (tb[2] + tb[3])
-        # Visit overlapping cameras nearest to the tile centre first so `best`
-        # tightens early and farther cameras skip projecting most tile pixels.
-        overlapping = [
-            k for k, c in enumerate(cams)
-            if not (c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2])
-        ]
-        overlapping.sort(key=lambda k: ((centres[k, 0] - tx) ** 2 + (centres[k, 1] - ty) ** 2, k))
-        for k in overlapping:
-            c = cams[k]
-            d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
-            # Preserve exact lowest-index tie-breaking from sequential camera order.
-            closer = (d < best) | ((d == best) & (k < choice))
-            if not closer.any():
-                continue
-            if closer.all():
-                u, v = c.to_pixels_world(px, py, pz, p)
-                inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
-                if not inside.any():
+    if use_two_pass:
+        # Pass 1: assign winning camera ID per output pixel (no images loaded).
+        tls = threading.local()
+
+        def _tile_frames() -> LocalFrames | None:
+            if not needs_ecef:
+                return None
+            fr = getattr(tls, "frames", None)
+            if fr is None:
+                fr = LocalFrames(crs)
+                tls.frames = fr
+            return fr
+
+        def _solve_tile_source(tile_rc: tuple[int, int]):
+            if cancelled and cancelled():
+                return None
+            r0, c0 = tile_rc
+            r1, c1 = min(r0 + TILE, rows), min(c0 + TILE, cols)
+            x = left + (np.arange(c0, c1) + 0.5) * res_out
+            y = top - (np.arange(r0, r1) + 0.5) * res_out
+            gx, gy = np.meshgrid(x, y)
+            gx, gy = gx.ravel(), gy.ravel()
+            z = dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(gx.shape, ground)
+            ok = np.isfinite(z)
+            if not ok.any():
+                return r0, r1, c0, c1, ()
+            idx = np.flatnonzero(ok)
+            px, py, pz = gx[idx], gy[idx], z[idx]
+            fr = _tile_frames()
+            p = fr.ecef(px, py, pz) if fr is not None else None
+            best = np.full(len(idx), np.inf)
+            choice = np.full(len(idx), -1)
+            tb = (x[0], x[-1], y[-1], y[0])
+            tx, ty = 0.5 * (tb[0] + tb[1]), 0.5 * (tb[2] + tb[3])
+            overlapping = [
+                k for k, c in enumerate(cams)
+                if not (c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2])
+            ]
+            overlapping.sort(key=lambda k: ((centres[k, 0] - tx) ** 2 + (centres[k, 1] - ty) ** 2, k))
+            for k in overlapping:
+                c = cams[k]
+                d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
+                closer = (d < best) | ((d == best) & (k < choice))
+                if not closer.any():
                     continue
-                cand = np.flatnonzero(inside)
-            else:
-                sel = np.flatnonzero(closer)
-                u, v = c.to_pixels_world(px[sel], py[sel], pz[sel], p[:, sel] if p is not None else None)
-                inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
-                if not inside.any():
+                if closer.all():
+                    u, v = c.to_pixels_world(px, py, pz, p)
+                    inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                    if not inside.any():
+                        continue
+                    cand = np.flatnonzero(inside)
+                else:
+                    sel = np.flatnonzero(closer)
+                    u, v = c.to_pixels_world(px[sel], py[sel], pz[sel], p[:, sel] if p is not None else None)
+                    inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                    if not inside.any():
+                        continue
+                    cand = sel[inside]
+                if use_occ:
+                    vis = ray_visible_over_dem(
+                        dem, s.height_offset, px[cand], py[cand], pz[cand], c.centre,
+                        n_steps=s.occlusion_steps, tol=s.occlusion_tol,
+                    )
+                    if not vis.any():
+                        continue
+                    cand = cand[vis]
+                best[cand], choice[cand] = d[cand], k
+
+            for patch in s.patches:
+                pk = cam_index_by_name.get(patch.camera_name)
+                if pk is None:
                     continue
-                cand = sel[inside]
-            u_in, v_in = u[inside], v[inside]
-            if use_occ:
-                vis = ray_visible_over_dem(
-                    dem, s.height_offset, px[cand], py[cand], pz[cand], c.centre,
-                    n_steps=s.occlusion_steps, tol=s.occlusion_tol,
+                in_poly = point_in_polygon(px, py, patch.polygon)
+                if not in_poly.any():
+                    continue
+                pi = np.flatnonzero(in_poly)
+                u, v = cams[pk].to_pixels_world(
+                    px[pi], py[pi], pz[pi], p[:, pi] if p is not None else None,
                 )
-                if not vis.any():
+                ok_p = (u >= 0) & (u < cams[pk].cal.width) & (v >= 0) & (v < cams[pk].cal.height)
+                if ok_p.any():
+                    choice[pi[ok_p]] = pk
+
+            rr, cc = np.divmod(idx, c1 - c0)
+            source[r0 + rr, c0 + cc] = choice + 1
+            used_k = tuple(int(k) for k in np.unique(choice[choice >= 0]))
+            return r0, r1, c0, c1, used_k
+
+        cam_bbox: dict[int, list[int]] = {}
+        if len(tiles) > 1:
+            log("Orthorectify 0%")
+        if eff_workers > 1 and len(tiles) >= 4:
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(tiles))) as ex:
+                for done_i, res_tile in enumerate(ex.map(_solve_tile_source, tiles), 1):
+                    if cancelled and cancelled():
+                        raise OrthoError("Cancelled")
+                    if res_tile is None:
+                        continue
+                    tr0, tr1, tc0, tc1, used_k = res_tile
+                    for k in used_k:
+                        bb = cam_bbox.get(k)
+                        if bb is None:
+                            cam_bbox[k] = [tr0, tr1, tc0, tc1]
+                        else:
+                            if tr0 < bb[0]:
+                                bb[0] = tr0
+                            if tr1 > bb[1]:
+                                bb[1] = tr1
+                            if tc0 < bb[2]:
+                                bb[2] = tc0
+                            if tc1 > bb[3]:
+                                bb[3] = tc1
+                    if len(tiles) > 1 and done_i % max(1, len(tiles) // 5) == 0:
+                        log(f"Orthorectify {50 * done_i // len(tiles)}%")
+        else:
+            for done_i, tile_rc in enumerate(tiles, 1):
+                if cancelled and cancelled():
+                    raise OrthoError("Cancelled")
+                res_tile = _solve_tile_source(tile_rc)
+                if res_tile is None:
                     continue
-                cand, u_in, v_in = cand[vis], u_in[vis], v_in[vis]
-            best[cand], choice[cand], bu[cand], bv[cand] = d[cand], k, u_in, v_in
+                tr0, tr1, tc0, tc1, used_k = res_tile
+                for k in used_k:
+                    bb = cam_bbox.get(k)
+                    if bb is None:
+                        cam_bbox[k] = [tr0, tr1, tc0, tc1]
+                    else:
+                        if tr0 < bb[0]:
+                            bb[0] = tr0
+                        if tr1 > bb[1]:
+                            bb[1] = tr1
+                        if tc0 < bb[2]:
+                            bb[2] = tc0
+                        if tc1 > bb[3]:
+                            bb[3] = tc1
+                if len(tiles) > 1 and done_i % max(1, len(tiles) // 5) == 0:
+                    log(f"Orthorectify {50 * done_i // len(tiles)}%")
 
-        # Apply manual Draw Patch polygon overrides
-        for patch in s.patches:
-            pk = cam_index_by_name.get(patch.camera_name)
-            if pk is None:
-                continue
-            in_poly = point_in_polygon(px, py, patch.polygon)
-            if not in_poly.any():
-                continue
-            pi = np.flatnonzero(in_poly)
-            u, v = cams[pk].to_pixels_world(
-                px[pi], py[pi], pz[pi], p[:, pi] if p is not None else None,
+        # Plan seam-mismatch patch coordinates before Pass 2 so every camera image is
+        # decoded once and sampled for both orthorectification and seam QA.
+        seam_patch = 48
+        seam_candidates = _seam_pick_candidates(source, left, top, res_out, max_points=150, seed=0)
+        seam_reqs_by_cam = _plan_seam_requests(cams, frames, height, seam_candidates, res_out, patch=seam_patch)
+        precomputed_seams = {}
+
+        # Pass 2: decode each participating camera once (in parallel when workers > 1).
+        active_cams = sorted(set(cam_bbox) | set(seam_reqs_by_cam))
+
+        def _make_cam_task(k: int):
+            bb = cam_bbox.get(k)
+            if bb is not None:
+                r0, r1, c0, c1 = bb
+                sub = source[r0:r1, c0:c1] == (k + 1)
+                mask_packed = np.packbits(sub)
+                n_bits = int(sub.size)
+            else:
+                r0 = r1 = c0 = c1 = 0
+                mask_packed = None
+                n_bits = 0
+            return (k, cams[k], r0, r1, c0, c1, mask_packed, n_bits, seam_reqs_by_cam.get(k, []))
+
+        def _apply_cam_result(result) -> None:
+            k, r0, r1, c0, c1, vals, seam_out = result
+            if vals is not None:
+                sub = source[r0:r1, c0:c1] == (k + 1)
+                ortho[r0:r1, c0:c1][sub] = vals
+            for pick_idx, slot, patch_gray in seam_out:
+                precomputed_seams[(pick_idx, slot)] = patch_gray
+
+        n_active = len(active_cams)
+        use_pool = eff_workers > 1 and n_active >= 2 and _can_spawn_pool()
+        if use_pool:
+            pool_workers = min(eff_workers, n_active)
+            ctx_mp = mp.get_context("spawn")
+            initargs = (
+                str(Path(s.dem)) if s.dem is not None else None,
+                float(s.height_offset),
+                float(ground),
+                crs.to_wkt() if needs_ecef else None,
+                float(left),
+                float(top),
+                float(res_out),
+                str(s.resampling),
+                np.dtype(dtype).str,
+                int(bands),
+                int(seam_patch),
             )
-            ok_p = (u >= 0) & (u < cams[pk].cal.width) & (v >= 0) & (v < cams[pk].cal.height)
-            if ok_p.any():
-                sel_p = pi[ok_p]
-                choice[sel_p] = pk
-                bu[sel_p], bv[sel_p] = u[ok_p], v[ok_p]
+            pool = ctx_mp.Pool(processes=pool_workers, initializer=_init_ortho_worker, initargs=initargs)
+            max_inflight = pool_workers * 2
+            pending: list = []
+            next_idx = 0
+            completed = 0
+            terminated = False
+            try:
+                while completed < n_active:
+                    if cancelled and cancelled():
+                        pool.terminate()
+                        terminated = True
+                        raise OrthoError("Cancelled")
+                    while next_idx < n_active and len(pending) < max_inflight:
+                        task = _make_cam_task(active_cams[next_idx])
+                        pending.append(pool.apply_async(_ortho_camera_worker, (task,)))
+                        next_idx += 1
+                    progressed = False
+                    still_pending = []
+                    for ar in pending:
+                        if ar.ready():
+                            _apply_cam_result(ar.get())
+                            completed += 1
+                            progressed = True
+                            if n_active > 1 and completed % max(1, n_active // 5) == 0:
+                                log(f"Orthorectify {50 + 50 * completed // n_active}%")
+                        else:
+                            still_pending.append(ar)
+                    pending = still_pending
+                    if not progressed and pending:
+                        pending[0].wait(0.05)
+                pool.close()
+            except Exception:
+                if not terminated:
+                    pool.terminate()
+                raise
+            finally:
+                pool.join()
+        else:
+            local_ctx = {
+                "dem": dem,
+                "height_offset": float(s.height_offset),
+                "ground": float(ground),
+                "frames": frames,
+                "left": float(left),
+                "top": float(top),
+                "res_out": float(res_out),
+                "resampling": str(s.resampling),
+                "dtype": np.dtype(dtype),
+                "bands": int(bands),
+                "patch_size": int(seam_patch),
+            }
+            for done_i, k in enumerate(active_cams, 1):
+                if cancelled and cancelled():
+                    raise OrthoError("Cancelled")
+                _apply_cam_result(_resample_camera_from_ctx(local_ctx, *_make_cam_task(k)))
+                if n_active > 1 and done_i % max(1, n_active // 5) == 0:
+                    log(f"Orthorectify {50 + 50 * done_i // n_active}%")
+        if len(tiles) > 1:
+            log("Orthorectify 100%")
+    else:
+        for t, (r0, c0) in enumerate(tiles):
+            if cancelled and cancelled():
+                raise OrthoError("Cancelled")
+            if len(tiles) > 1 and t % max(1, len(tiles) // 10) == 0:
+                log(f"Orthorectify {100 * t // len(tiles)}%")
+            r1, c1 = min(r0 + TILE, rows), min(c0 + TILE, cols)
+            x = left + (np.arange(c0, c1) + 0.5) * res_out
+            y = top - (np.arange(r0, r1) + 0.5) * res_out
+            gx, gy = np.meshgrid(x, y)
+            gx, gy = gx.ravel(), gy.ravel()
+            z = dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(gx.shape, ground)
+            ok = np.isfinite(z)
+            if not ok.any():
+                continue
+            idx = np.flatnonzero(ok)
+            px, py, pz = gx[idx], gy[idx], z[idx]
+            p = frames.ecef(px, py, pz) if frames is not None else None
+            best = np.full(len(idx), np.inf)
+            choice = np.full(len(idx), -1)
+            bu, bv = np.zeros(len(idx)), np.zeros(len(idx))
+            tb = (x[0], x[-1], y[-1], y[0])
+            tx, ty = 0.5 * (tb[0] + tb[1]), 0.5 * (tb[2] + tb[3])
+            # Visit overlapping cameras nearest to the tile centre first so `best`
+            # tightens early and farther cameras skip projecting most tile pixels.
+            overlapping = [
+                k for k, c in enumerate(cams)
+                if not (c.bbox[0] > tb[1] or c.bbox[1] < tb[0] or c.bbox[2] > tb[3] or c.bbox[3] < tb[2])
+            ]
+            overlapping.sort(key=lambda k: ((centres[k, 0] - tx) ** 2 + (centres[k, 1] - ty) ** 2, k))
+            for k in overlapping:
+                c = cams[k]
+                d = (px - centres[k, 0]) ** 2 + (py - centres[k, 1]) ** 2
+                # Preserve exact lowest-index tie-breaking from sequential camera order.
+                closer = (d < best) | ((d == best) & (k < choice))
+                if not closer.any():
+                    continue
+                if closer.all():
+                    u, v = c.to_pixels_world(px, py, pz, p)
+                    inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                    if not inside.any():
+                        continue
+                    cand = np.flatnonzero(inside)
+                else:
+                    sel = np.flatnonzero(closer)
+                    u, v = c.to_pixels_world(px[sel], py[sel], pz[sel], p[:, sel] if p is not None else None)
+                    inside = (u >= 0) & (u < c.cal.width) & (v >= 0) & (v < c.cal.height)
+                    if not inside.any():
+                        continue
+                    cand = sel[inside]
+                u_in, v_in = u[inside], v[inside]
+                if use_occ:
+                    vis = ray_visible_over_dem(
+                        dem, s.height_offset, px[cand], py[cand], pz[cand], c.centre,
+                        n_steps=s.occlusion_steps, tol=s.occlusion_tol,
+                    )
+                    if not vis.any():
+                        continue
+                    cand, u_in, v_in = cand[vis], u_in[vis], v_in[vis]
+                best[cand], choice[cand], bu[cand], bv[cand] = d[cand], k, u_in, v_in
 
-        tile_out = np.zeros((len(idx), bands), dtype)
-        for k in np.unique(choice[choice >= 0]):
-            sel = choice == k
-            tile_out[sel] = _to_dtype(resample(image(int(k)), bu[sel], bv[sel], s.resampling), dtype)
-        rr, cc = np.divmod(idx, c1 - c0)
-        ortho[r0 + rr, c0 + cc] = tile_out
-        source[r0 + rr, c0 + cc] = choice + 1
-    if len(tiles) > 1:
-        log("Orthorectify 100%")
+            # Apply manual Draw Patch polygon overrides
+            for patch in s.patches:
+                pk = cam_index_by_name.get(patch.camera_name)
+                if pk is None:
+                    continue
+                in_poly = point_in_polygon(px, py, patch.polygon)
+                if not in_poly.any():
+                    continue
+                pi = np.flatnonzero(in_poly)
+                u, v = cams[pk].to_pixels_world(
+                    px[pi], py[pi], pz[pi], p[:, pi] if p is not None else None,
+                )
+                ok_p = (u >= 0) & (u < cams[pk].cal.width) & (v >= 0) & (v < cams[pk].cal.height)
+                if ok_p.any():
+                    sel_p = pi[ok_p]
+                    choice[sel_p] = pk
+                    bu[sel_p], bv[sel_p] = u[ok_p], v[ok_p]
 
-    def height(gx, gy):
-        return dem.sample(gx, gy) + s.height_offset if dem is not None else np.full(np.shape(gx), ground)
+            tile_out = np.zeros((len(idx), bands), dtype)
+            for k in np.unique(choice[choice >= 0]):
+                sel = choice == k
+                tile_out[sel] = _to_dtype(resample(image(int(k)), bu[sel], bv[sel], s.resampling), dtype)
+            rr, cc = np.divmod(idx, c1 - c0)
+            ortho[r0 + rr, c0 + cc] = tile_out
+            source[r0 + rr, c0 + cc] = choice + 1
+        if len(tiles) > 1:
+            log("Orthorectify 100%")
 
     gains = None
     if s.color_balance and len(cams) >= 2:
         log("Color balancing across seamlines…")
         gains = estimate_color_gains(cams, frames, height, image, source, left, top, res_out, bands)
+        cache.clear()
         for k in np.unique(source[source > 0]) - 1:
             g = gains[int(k)]
             if np.allclose(g, 1.0, atol=1e-3):
@@ -718,7 +1119,12 @@ def _orthorectify_cameras(cams: list[PosedCamera], notes: list[str], out_parent:
     slug = _slug(s.dem_label)
 
     log("Seamline mismatch…")
-    seams = seam_mismatch(cams, frames, height, image, source, left, top, res_out)
+    seams = seam_mismatch(
+        cams, frames, height, image, source, left, top, res_out,
+        precomputed=precomputed_seams, candidates=seam_candidates,
+    )
+    cache.clear()
+    precomputed_seams = None
     with open(out / f"seams_{slug}.csv", "w") as f:
         f.write("x,y,image_a,image_b,dx,dy,mismatch,ncc\n")
         for m in seams:
@@ -1021,12 +1427,15 @@ def _resample_gray_bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np
     return out
 
 
-def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, image, source: np.ndarray,
-                  left: float, top: float, res: float, max_points: int = 150, patch: int = 48,
-                  search: int = 6, min_ncc: float = 0.6, seed: int = 0) -> list[SeamPoint]:
-    """Geometric mismatch along the seamlines: at sample points where two images meet, render
-    the same ground patch from both, and find the shift that best aligns them. A shift of
-    zero means features continue across the seam; ASPRS allows up to 2 * RMSE_H."""
+def _seam_pick_candidates(
+    source: np.ndarray,
+    left: float,
+    top: float,
+    res: float,
+    *,
+    max_points: int = 150,
+    seed: int = 0,
+) -> list[tuple[int, int, float, float]]:
     h = (source[:, 1:] != source[:, :-1]) & (source[:, 1:] > 0) & (source[:, :-1] > 0)  # east-west neighbours
     v = (source[1:, :] != source[:-1, :]) & (source[1:, :] > 0) & (source[:-1, :] > 0)  # north-south
     hr, hc = np.nonzero(h)
@@ -1036,6 +1445,67 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
     if not len(rr):
         return []
     pick = np.random.default_rng(seed).choice(len(rr), min(max_points * 3, len(rr)), replace=False)
+    out: list[tuple[int, int, float, float]] = []
+    for k in pick:
+        r, c = int(rr[k]), int(cc[k])
+        if across[k]:
+            out.append((int(source[r, c]) - 1, int(source[r, c + 1]) - 1,
+                        left + (c + 1) * res, top - (r + 0.5) * res))
+        else:
+            out.append((int(source[r, c]) - 1, int(source[r + 1, c]) - 1,
+                        left + (c + 0.5) * res, top - (r + 1) * res))
+    return out
+
+
+def _plan_seam_requests(
+    cams: list[PosedCamera],
+    frames: LocalFrames | None,
+    height,
+    candidates: list[tuple[int, int, float, float]],
+    res: float,
+    *,
+    patch: int = 48,
+) -> dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]]:
+    """Project seam candidate patches once and group pixel requests by camera index."""
+    if not candidates:
+        return {}
+    half = patch // 2
+    off = (np.arange(patch) - half + 0.5) * res
+    ox, oy = np.meshgrid(off, -off)
+    ox_flat, oy_flat = ox.ravel(), oy.ravel()
+    by_cam: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = {}
+    for pick_idx, (a, b, x0, y0) in enumerate(candidates):
+        px = x0 + ox_flat
+        py = y0 + oy_flat
+        gz = height(px, py)
+        if not np.isfinite(gz).all():
+            continue
+        p = frames.ecef(px, py, gz) if frames is not None else None
+        uvs = []
+        for cam in (a, b):
+            u, v = cams[cam].to_pixels_world(px, py, gz, p)
+            w, hh = cams[cam].cal.width, cams[cam].cal.height
+            if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
+                break
+            uvs.append((u, v))
+        if len(uvs) == 2:
+            by_cam.setdefault(a, []).append((pick_idx, 0, uvs[0][0], uvs[0][1]))
+            by_cam.setdefault(b, []).append((pick_idx, 1, uvs[1][0], uvs[1][1]))
+    return by_cam
+
+
+def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, image, source: np.ndarray,
+                  left: float, top: float, res: float, max_points: int = 150, patch: int = 48,
+                  search: int = 6, min_ncc: float = 0.6, seed: int = 0,
+                  precomputed: dict[tuple[int, int], np.ndarray] | None = None,
+                  candidates: list[tuple[int, int, float, float]] | None = None) -> list[SeamPoint]:
+    """Geometric mismatch along the seamlines: at sample points where two images meet, render
+    the same ground patch from both, and find the shift that best aligns them. A shift of
+    zero means features continue across the seam; ASPRS allows up to 2 * RMSE_H."""
+    if candidates is None:
+        candidates = _seam_pick_candidates(source, left, top, res, max_points=max_points, seed=seed)
+    if not candidates:
+        return []
     half = patch // 2
     off = (np.arange(patch) - half + 0.5) * res
     ox, oy = np.meshgrid(off, -off)
@@ -1044,37 +1514,38 @@ def seam_mismatch(cams: list[PosedCamera], frames: LocalFrames | None, height, i
     # Process random candidates in batches grouped by camera pair so both images
     # stay hot in the caller's bounded LRU cache without biasing camera coverage
     # or keeping an unbounded full-frame grayscale cache in memory.
-    def _candidate_info(k: int) -> tuple[int, int, float, float]:
-        r, c = int(rr[k]), int(cc[k])
-        if across[k]:
-            return int(source[r, c]) - 1, int(source[r, c + 1]) - 1, left + (c + 1) * res, top - (r + 0.5) * res
-        return int(source[r, c]) - 1, int(source[r + 1, c]) - 1, left + (c + 0.5) * res, top - (r + 1) * res
-
     out: list[SeamPoint] = []
     pos = 0
-    total = len(pick)
+    total = len(candidates)
     while pos < total and len(out) < max_points:
         need = max_points - len(out)
-        batch_len = need if pos == 0 else min(total - pos, max(need * 2, 16))
-        batch = [_candidate_info(int(k)) for k in pick[pos:pos + batch_len]]
+        batch_len = min(total - pos, need if pos == 0 else max(need * 2, 16))
+        batch = [(pick_idx, *candidates[pick_idx]) for pick_idx in range(pos, pos + batch_len)]
         pos += batch_len
-        batch.sort(key=lambda item: (min(item[0], item[1]), max(item[0], item[1])))
-        for a, b, x0, y0 in batch:
-            px = x0 + ox_flat
-            py = y0 + oy_flat
-            gz = height(px, py)
-            if not np.isfinite(gz).all():
-                continue
-            p = frames.ecef(px, py, gz) if frames is not None else None
-            grey = []
-            for cam in (a, b):
-                u, v = cams[cam].to_pixels_world(px, py, gz, p)
-                w, hh = cams[cam].cal.width, cams[cam].cal.height
-                if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
-                    break
-                grey.append(_resample_gray_bilinear(image(cam), u, v).reshape(patch, patch))
-            if len(grey) < 2:
-                continue
+        batch.sort(key=lambda item: (min(item[1], item[2]), max(item[1], item[2])))
+        for pick_idx, a, b, x0, y0 in batch:
+            if precomputed is not None:
+                g0 = precomputed.get((pick_idx, 0))
+                g1 = precomputed.get((pick_idx, 1))
+                if g0 is None or g1 is None:
+                    continue
+                grey = [g0, g1]
+            else:
+                px = x0 + ox_flat
+                py = y0 + oy_flat
+                gz = height(px, py)
+                if not np.isfinite(gz).all():
+                    continue
+                p = frames.ecef(px, py, gz) if frames is not None else None
+                grey = []
+                for cam in (a, b):
+                    u, v = cams[cam].to_pixels_world(px, py, gz, p)
+                    w, hh = cams[cam].cal.width, cams[cam].cal.height
+                    if not ((u >= 0) & (u < w) & (v >= 0) & (v < hh)).all():
+                        break
+                    grey.append(_resample_gray_bilinear(image(cam), u, v).reshape(patch, patch))
+                if len(grey) < 2:
+                    continue
             found = _ncc_shift(grey[0], grey[1], search)
             if found is None or found[2] < min_ncc:
                 continue
