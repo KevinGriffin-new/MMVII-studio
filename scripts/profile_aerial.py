@@ -196,7 +196,7 @@ class StageRecorder:
     def current_parent(self) -> str | None:
         return self._stack[-1][0] if self._stack else None
 
-    def record_call(self, name: str, fn, *args, sample_live_rss: bool = True, **kwargs):
+    def _invoke(self, name: str, fn, args: tuple, kwargs: dict, *, sample_live_rss: bool = True):
         parent = self._stack[-1][0] if self._stack else None
         bucket = self._buckets.get(name)
         if bucket is None:
@@ -244,12 +244,15 @@ class StageRecorder:
                 if ch_before is not None and ch_after > ch_before:
                     bucket.child_peak_delta_mib += ch_after - ch_before
 
+    def record_call(self, name: str, fn, /, *args, **kwargs):
+        return self._invoke(name, fn, args, kwargs)
+
     def wrap(self, obj, attr: str, name: str | None = None, *, sample_live_rss: bool = True):
         orig = getattr(obj, attr)
         label = name or attr
 
         def wrapped(*args, **kwargs):
-            return self.record_call(label, orig, *args, sample_live_rss=sample_live_rss, **kwargs)
+            return self._invoke(label, orig, args, kwargs, sample_live_rss=sample_live_rss)
 
         setattr(obj, attr, wrapped)
 
@@ -274,7 +277,7 @@ class _MethodProxy:
         def wrapped(*args, **kwargs):
             # Inner OpenCV calls can run thousands of times; avoid spawning `ps` on macOS per call.
             sample_live = not (sys.platform == "darwin")
-            return self._recorder.record_call(label, orig, *args, sample_live_rss=sample_live, **kwargs)
+            return self._recorder._invoke(label, orig, args, kwargs, sample_live_rss=sample_live)
 
         return wrapped
 
@@ -337,8 +340,8 @@ def _install_hooks(script_name: str, mod, recorder: StageRecorder) -> None:
 
             def wrapped_fm(*args, **kwargs):
                 sample_live = not (sys.platform == "darwin")
-                return recorder.record_call(
-                    "pair_ransac", orig_fm, *args, sample_live_rss=sample_live, **kwargs
+                return recorder._invoke(
+                    "pair_ransac", orig_fm, args, kwargs, sample_live_rss=sample_live
                 )
 
             cv2.SIFT_create = wrapped_sift

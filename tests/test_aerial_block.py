@@ -107,6 +107,17 @@ def test_stage_recorder_exclusive_peak_attribution_and_repeats(monkeypatch):
     assert prof._mmvii_step_label(["OriBundleAdj", ".*", "InitGlob", "Constrained"]) == "mmvii:OriBundleAdj:Constrained"
     assert prof._mmvii_step_label(["OriPoseEstimRelAllPairs", "RelInit"]) == "mmvii:OriPoseEstimRelAllPairs"
 
+    # Wrapped callables accepting kwargs named `name`, `fn`, or `sample_live_rss` must not collide.
+    class _Holder:
+        @staticmethod
+        def match(root, *, name="default", fn=None, sample_live_rss=False):
+            return (root, name, fn, sample_live_rss)
+
+    monkeypatch.setattr(prof, "_peak_rss_mib", lambda: {"python_peak_mib": 100.0, "child_peak_mib": 0.0})
+    rec2 = prof.StageRecorder()
+    rec2.wrap(_Holder, "match", "match_photos_opencv")
+    assert _Holder.match("r", name="Studio", fn="x", sample_live_rss=True) == ("r", "Studio", "x", True)
+
 
 def test_native_disparity_uses_principal_point_offset(monkeypatch, tmp_path):
     cv = pytest.importorskip("cv2")
