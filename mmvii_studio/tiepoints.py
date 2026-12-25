@@ -19,12 +19,16 @@ track against an :class:`~mmvii_studio.mmvii_ori.MMVIIOrientation` and computes:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
+import multiprocessing
+import os
 import shutil
+import tempfile
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -33,6 +37,14 @@ import numpy as np
 
 from . import mmvii
 from . import mmvii_ori
+
+
+def default_match_workers() -> int:
+    """Conservative default worker count for parallel SIFT detection and pair verification."""
+    cpus = os.cpu_count() or 1
+    if cpus <= 1:
+        return 1
+    return min(8, max(1, cpus - 1))
 
 
 @dataclass
@@ -81,6 +93,7 @@ class MatchOptions:
     min_track_len: int = 2
     reference_preselection: bool = False
     max_pair_distance_m: float = 0.0  # >0 enables spatial preselection when positions given
+    workers: int = 0  # 0 = conservative auto default_match_workers(); 1 = serial
 
 
 @dataclass(frozen=True)
@@ -235,20 +248,38 @@ def list_mmvii_tiepoint_dirs(root: Path) -> list[str]:
 
 def build_tracks_from_pairs(
     pairwise_matches: Iterable[tuple[str, str, Sequence[tuple[int, int]]]],
-    keypoints: dict[str, Sequence[tuple[float, float]]],
+    keypoints: dict[str, Sequence[tuple[float, float]] | np.ndarray],
     *,
     min_track_len: int = 2,
 ) -> list[TiePointTrack]:
     """Merge verified pairwise keypoint matches into consistent multi-view tracks.
 
     `pairwise_matches` yields `(im1, im2, [(kp_idx1, kp_idx2), ...])`.
-    `keypoints` maps `image_name -> [(x_px, y_px), ...]`.
+    `keypoints` maps `image_name -> [(x_px, y_px), ...]` or an ``(N, 2)`` NumPy array.
     Any connected component that would place two distinct keypoints from the same image
     in the same track is rejected as inconsistent (standard SfM track consistency check).
     """
-    parent: dict[tuple[str, int], tuple[str, int]] = {}
+    sorted_imgs = sorted(keypoints)
+    img_offset: dict[str, int] = {}
+    img_len: dict[str, int] = {}
+    offsets: list[int] = []
+    total_nodes = 0
+    for im in sorted_imgs:
+        n_kp = len(keypoints[im])
+        img_offset[im] = total_nodes
+        img_len[im] = n_kp
+        offsets.append(total_nodes)
+        total_nodes += n_kp
 
-    def find(node: tuple[str, int]) -> tuple[str, int]:
+    if total_nodes == 0:
+        return []
+
+    # Compact integer Union-Find indexed by node_id = img_offset[im] + kp_idx.
+    # Because sorted_imgs is lexicographically ordered, integer comparison matches
+    # tuple comparison (im1, i1) < (im2, i2) exactly.
+    parent: dict[int, int] = {}
+
+    def find(node: int) -> int:
         root = node
         while parent.get(root, root) != root:
             root = parent[root]
@@ -258,49 +289,290 @@ def build_tracks_from_pairs(
             node = nxt
         return root
 
-    def union(a: tuple[str, int], b: tuple[str, int]):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
     for im1, im2, pairs in pairwise_matches:
         if im1 == im2:
             continue
+        off1 = img_offset.get(im1)
+        off2 = img_offset.get(im2)
+        if off1 is None or off2 is None:
+            continue
         for i1, i2 in pairs:
-            n1, n2 = (im1, int(i1)), (im2, int(i2))
-            parent.setdefault(n1, n1)
-            parent.setdefault(n2, n2)
-            union(n1, n2)
+            n1 = off1 + int(i1)
+            n2 = off2 + int(i2)
+            if n1 not in parent:
+                parent[n1] = n1
+            if n2 not in parent:
+                parent[n2] = n2
+            ra, rb = find(n1), find(n2)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
 
-    groups: dict[tuple[str, int], list[tuple[str, int]]] = defaultdict(list)
+    if not parent:
+        return []
+
+    groups: dict[int, list[int]] = defaultdict(list)
     for node in parent:
         groups[find(node)].append(node)
+
+    import bisect
 
     tracks: list[TiePointTrack] = []
     next_id = 1
     for members in groups.values():
         if len(members) < min_track_len:
             continue
-        seen_imgs: set[str] = set()
+        members.sort()
+        prev_img_idx = -1
         consistent = True
         obs: list[tuple[str, float, float]] = []
-        for im, kidx in sorted(members):
-            if im in seen_imgs:
+        for node in members:
+            img_idx = bisect.bisect_right(offsets, node) - 1
+            if img_idx == prev_img_idx:
                 consistent = False
                 break
-            seen_imgs.add(im)
-            x, y = keypoints[im][kidx]
-            obs.append((im, float(x), float(y)))
+            prev_img_idx = img_idx
+            im = sorted_imgs[img_idx]
+            kidx = node - offsets[img_idx]
+            pt = keypoints[im][kidx]
+            obs.append((im, float(pt[0]), float(pt[1])))
         if consistent and len(obs) >= min_track_len:
             tracks.append(TiePointTrack(next_id, obs))
             next_id += 1
     return tracks
 
 
-# ---------------- OpenCV SIFT companion matcher ----------------
+# ---------------- OpenCV SIFT companion matcher (vectorized + spawn-pooled) ----------------
+
+_SINGLE_THREAD_ENV_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+_WORKER_FEATURE_CACHE: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+_WORKER_CACHE_DIR: str = ""
+_WORKER_CACHE_MAX = 64
+
+
+def _pair_ransac_seed(im_a: str, im_b: str) -> int:
+    """Deterministic 31-bit RNG seed derived solely from the ordered pair names."""
+    digest = hashlib.blake2b(f"{im_a}\0{im_b}".encode("utf-8"), digest_size=4).digest()
+    return int.from_bytes(digest, "little") & 0x7FFFFFFF
+
+
+def _match_descriptors_ratio(
+    desc_a: np.ndarray,
+    norm_a: np.ndarray,
+    desc_b: np.ndarray,
+    norm_b: np.ndarray,
+    ratio_threshold: float,
+    tiepoint_limit: int,
+    min_matches: int,
+    *,
+    chunk_rows: int = 512,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized chunked BLAS SGEMM squared-L2 knn(k=2) + Lowe ratio test.
+
+    Computes ``||a - b||^2 = ||a||^2 + ||b||^2 - 2 a·b`` in L3-sized row chunks,
+    eliminating per-DMatch Python boxing and loops while matching brute-force L2
+    ``BFMatcher.knnMatch(k=2)`` + Lowe ratio numerically.
+    """
+    na, nb = desc_a.shape[0], desc_b.shape[0]
+    if na == 0 or nb < 2:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    ratio_sq = np.float32(ratio_threshold * ratio_threshold)
+    desc_bt = desc_b.T
+    q_parts: list[np.ndarray] = []
+    t_parts: list[np.ndarray] = []
+    d_parts: list[np.ndarray] = []
+
+    for r0 in range(0, na, chunk_rows):
+        r1 = min(r0 + chunk_rows, na)
+        d2 = norm_a[r0:r1, None] + norm_b[None, :] - np.float32(2.0) * (desc_a[r0:r1] @ desc_bt)
+        np.maximum(d2, np.float32(0.0), out=d2)
+        top2 = np.argpartition(d2, (0, 1), axis=1)[:, :2]
+        rows = np.arange(r1 - r0)
+        j0 = top2[:, 0]
+        j1 = top2[:, 1]
+        d0 = d2[rows, j0]
+        d1 = d2[rows, j1]
+        keep = d0 < (ratio_sq * d1)
+        if keep.any():
+            q_parts.append(np.flatnonzero(keep).astype(np.int32) + r0)
+            t_parts.append(j0[keep].astype(np.int32))
+            d_parts.append(d0[keep])
+
+    if not q_parts:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    q_all = np.concatenate(q_parts)
+    if len(q_all) < min_matches:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    t_all = np.concatenate(t_parts)
+    d_all = np.concatenate(d_parts)
+    # Deterministic sort by (squared_distance, queryIdx, trainIdx)
+    order = np.lexsort((t_all, q_all, d_all))
+    if len(order) > tiepoint_limit:
+        order = order[:tiepoint_limit]
+    return q_all[order], t_all[order]
+
+
+def _match_worker_init(cache_dir: str) -> None:
+    """Configure spawned worker threads to 1 so pool workers never oversubscribe CPU cores."""
+    global _WORKER_CACHE_DIR
+    import cv2  # type: ignore
+
+    cv2.setNumThreads(1)
+    _WORKER_CACHE_DIR = cache_dir
+    _WORKER_FEATURE_CACHE.clear()
+
+
+def _load_cached_features(
+    img_idx: int,
+    cache_dir: str,
+    cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    hit = cache.get(img_idx)
+    if hit is not None:
+        cache.move_to_end(img_idx)
+        return hit
+    base = Path(cache_dir)
+    kp = np.load(base / f"kp_{img_idx}.npy", mmap_mode="r")
+    desc = np.load(base / f"desc_{img_idx}.npy", mmap_mode="r")
+    norm = np.load(base / f"norm_{img_idx}.npy", mmap_mode="r")
+    if len(cache) >= _WORKER_CACHE_MAX:
+        cache.popitem(last=False)
+    cache[img_idx] = (kp, desc, norm)
+    return kp, desc, norm
+
+
+def _detect_image_task(task: tuple[int, str, int, int, str]) -> tuple[int, int]:
+    """Detect SIFT keypoints/descriptors for one image and save them to the disk cache."""
+    import cv2  # type: ignore
+
+    img_idx, abs_path, downscale, keypoint_limit, cache_dir = task
+    img = cv2.imread(abs_path, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return img_idx, 0
+    scale = 1.0 / max(1, int(downscale))
+    if scale < 1.0:
+        img = cv2.resize(img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    sift = cv2.SIFT_create(nfeatures=max(100, int(keypoint_limit)))
+    kps, desc = sift.detectAndCompute(img, None)
+    if desc is None or len(kps) == 0:
+        return img_idx, 0
+
+    inv_s = 1.0 / scale
+    kp_arr = np.asarray(cv2.KeyPoint_convert(kps), dtype=np.float64) * inv_s
+    desc_f32 = np.ascontiguousarray(desc, dtype=np.float32)
+    norm2 = np.einsum("ij,ij->i", desc_f32, desc_f32)
+
+    base = Path(cache_dir)
+    np.save(base / f"kp_{img_idx}.npy", kp_arr)
+    np.save(base / f"desc_{img_idx}.npy", desc_f32)
+    np.save(base / f"norm_{img_idx}.npy", norm2)
+    return img_idx, int(len(kp_arr))
+
+
+def _verify_pair_batch_task(
+    task: tuple[list[tuple[int, int, int, str, str]], float, int, float, int, str],
+) -> list[tuple[int, str, str, np.ndarray, np.ndarray]]:
+    """Verify a batch of candidate pairs using mmap-cached features and pair-deterministic RANSAC."""
+    import cv2  # type: ignore
+
+    batch, ratio_threshold, tiepoint_limit, ransac_reproj_px, min_inliers, cache_dir = task
+    min_matches = max(8, min_inliers)
+    verified: list[tuple[int, str, str, np.ndarray, np.ndarray]] = []
+    cache = _WORKER_FEATURE_CACHE
+    for pair_order, idx_a, idx_b, name_a, name_b in batch:
+        kp_a, desc_a, norm_a = _load_cached_features(idx_a, cache_dir, cache)
+        kp_b, desc_b, norm_b = _load_cached_features(idx_b, cache_dir, cache)
+        q_idx, t_idx = _match_descriptors_ratio(
+            desc_a, norm_a, desc_b, norm_b, ratio_threshold, tiepoint_limit, min_matches
+        )
+        if len(q_idx) < min_matches:
+            continue
+        pts1 = np.ascontiguousarray(kp_a[q_idx], dtype=np.float64)
+        pts2 = np.ascontiguousarray(kp_b[t_idx], dtype=np.float64)
+        cv2.setRNGSeed(_pair_ransac_seed(name_a, name_b))
+        _, mask = cv2.findFundamentalMat(pts1, pts2, cv2.FM_RANSAC, ransac_reproj_px, 0.99)
+        if mask is None:
+            continue
+        inlier_mask = mask.ravel().astype(bool)
+        if int(inlier_mask.sum()) >= min_inliers:
+            verified.append((pair_order, name_a, name_b, q_idx[inlier_mask], t_idx[inlier_mask]))
+    return verified
+
+
+def _run_pool_cancellable(
+    pool,
+    fn,
+    tasks: list,
+    *,
+    cancel: threading.Event | None,
+    on_item: Callable[[int, object], None] | None = None,
+) -> list:
+    """Dispatch tasks to a multiprocessing Pool and terminate workers promptly on cancellation."""
+    if cancel and cancel.is_set():
+        raise RuntimeError("Tie-point matching cancelled")
+    pending = [(idx, pool.apply_async(fn, (task,))) for idx, task in enumerate(tasks)]
+    results: list[object] = [None] * len(tasks)
+    remaining = list(pending)
+    while remaining:
+        if cancel and cancel.is_set():
+            pool.terminate()
+            pool.join()
+            raise RuntimeError("Tie-point matching cancelled")
+        still_running = []
+        progressed = False
+        for idx, async_res in remaining:
+            if async_res.ready():
+                val = async_res.get()
+                results[idx] = val
+                progressed = True
+                if on_item is not None:
+                    on_item(idx, val)
+            else:
+                still_running.append((idx, async_res))
+        remaining = still_running
+        if remaining and not progressed:
+            if cancel is not None:
+                cancel.wait(0.02)
+            else:
+                remaining[0][1].wait(0.05)
+    return results
+
+
+def _spawn_match_pool(workers: int, cache_dir: str):
+    """Spawn a worker pool with single-threaded BLAS/OpenMP inherited before NumPy import."""
+    import sys
+
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    if not main_file or not Path(main_file).is_file():
+        return None
+    ctx = multiprocessing.get_context("spawn")
+    saved = {k: os.environ.get(k) for k in _SINGLE_THREAD_ENV_KEYS}
+    try:
+        for k in _SINGLE_THREAD_ENV_KEYS:
+            os.environ[k] = "1"
+        return ctx.Pool(processes=workers, initializer=_match_worker_init, initargs=(cache_dir,))
+    finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
 
 def match_photos_opencv(
     root: Path,
@@ -312,9 +584,11 @@ def match_photos_opencv(
     cancel: threading.Event | None = None,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> TiePointSet:
-    """Explicit OpenCV SIFT + Lowe ratio + RANSAC F-matrix matcher.
+    """Explicit OpenCV SIFT + vectorized Lowe ratio + pair-deterministic RANSAC F-matrix matcher.
 
-    Raises ImportError if OpenCV (`cv2`) is not installed.
+    Uses a spawn process pool with disk-staged ``.npy`` feature caches when ``workers > 1``
+    (default: :func:`default_match_workers`). Serial and parallel runs produce identical inliers
+    and tracks. Raises ImportError if OpenCV (``cv2``) is not installed.
     """
     try:
         import cv2  # type: ignore
@@ -325,79 +599,158 @@ def match_photos_opencv(
         ) from e
 
     root = Path(root)
-    scale = 1.0 / max(1, int(options.downscale))
-    sift = cv2.SIFT_create(nfeatures=max(100, int(options.keypoint_limit)))
-
-    keypoints: dict[str, list[tuple[float, float]]] = {}
-    descriptors: dict[str, np.ndarray] = {}
     imgs = list(image_paths)
+    if cancel and cancel.is_set():
+        raise RuntimeError("Tie-point matching cancelled")
+
+    req_workers = int(options.workers)
+    workers = default_match_workers() if req_workers <= 0 else req_workers
     total_steps = len(imgs) + max(1, len(imgs) * (len(imgs) - 1) // 2)
     step = 0
 
-    for rel in imgs:
-        if cancel and cancel.is_set():
-            raise RuntimeError("Tie-point matching cancelled")
-        if progress:
-            progress(step, total_steps, f"Detecting SIFT features: {rel}")
-        step += 1
-        img = cv2.imread(str(root / rel), cv2.IMREAD_GRAYSCALE)
-        if img is None:
-            continue
-        if scale < 1.0:
-            img = cv2.resize(img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        kps, desc = sift.detectAndCompute(img, None)
-        if desc is None or len(kps) == 0:
-            continue
-        inv_s = 1.0 / scale
-        keypoints[rel] = [(kp.pt[0] * inv_s, kp.pt[1] * inv_s) for kp in kps]
-        descriptors[rel] = desc
+    with tempfile.TemporaryDirectory(prefix="mmvii-sift-cache-") as cache_dir:
+        detect_tasks = [
+            (idx, str(root / rel), int(options.downscale), int(options.keypoint_limit), cache_dir)
+            for idx, rel in enumerate(imgs)
+        ]
+        use_pool = workers > 1 and len(detect_tasks) > 1
+        pool = None
+        valid_indices: list[int] = []
 
-    # Build candidate pairs (all pairs, or spatial preselection if requested)
-    valid = [im for im in imgs if im in descriptors]
-    cand_pairs: list[tuple[str, str]] = []
-    for i in range(len(valid)):
-        for j in range(i + 1, len(valid)):
-            a, b = valid[i], valid[j]
-            if (options.reference_preselection and options.max_pair_distance_m > 0
-                    and positions_xy and a in positions_xy and b in positions_xy):
-                dx = positions_xy[a][0] - positions_xy[b][0]
-                dy = positions_xy[a][1] - positions_xy[b][1]
-                if math.hypot(dx, dy) > options.max_pair_distance_m:
-                    continue
-            cand_pairs.append((a, b))
+        try:
+            if use_pool:
+                pool = _spawn_match_pool(min(workers, max(len(detect_tasks), 1)), cache_dir)
+                if pool is None:
+                    use_pool = False
+            if use_pool and pool is not None:
+                if progress:
+                    progress(step, total_steps, f"Detecting SIFT features ({len(imgs)} images, {workers} workers)")
 
-    matcher = cv2.BFMatcher(cv2.NORM_L2)
-    verified_pairs: list[tuple[str, str, list[tuple[int, int]]]] = []
-    for a, b in cand_pairs:
-        if cancel and cancel.is_set():
-            raise RuntimeError("Tie-point matching cancelled")
-        if progress:
-            progress(step, total_steps, f"Matching {Path(a).name} <-> {Path(b).name}")
-        step += 1
-        raw = matcher.knnMatch(descriptors[a], descriptors[b], k=2)
-        good = []
-        for pair in raw:
-            if len(pair) == 2 and pair[0].distance < options.ratio_threshold * pair[1].distance:
-                good.append(pair[0])
-        if len(good) < max(8, options.min_inliers):
-            continue
-        good.sort(key=lambda m: m.distance)
-        good = good[: options.tiepoint_limit]
-        pts1 = np.array([keypoints[a][m.queryIdx] for m in good], dtype=np.float64)
-        pts2 = np.array([keypoints[b][m.trainIdx] for m in good], dtype=np.float64)
-        _, mask = cv2.findFundamentalMat(pts1, pts2, cv2.FM_RANSAC, options.ransac_reproj_px, 0.99)
-        if mask is None:
-            continue
-        inliers = [(good[k].queryIdx, good[k].trainIdx) for k in range(len(good)) if mask[k, 0]]
-        if len(inliers) >= options.min_inliers:
-            verified_pairs.append((a, b, inliers))
+                def _on_detect(_i: int, res: object) -> None:
+                    nonlocal step
+                    step += 1
+                    img_idx, _ = res  # type: ignore[misc]
+                    if progress:
+                        progress(step, total_steps, f"Detected SIFT features: {imgs[img_idx]}")
+
+                detect_results = _run_pool_cancellable(
+                    pool, _detect_image_task, detect_tasks, cancel=cancel, on_item=_on_detect
+                )
+                valid_indices = [idx for idx, n_kp in detect_results if n_kp > 0]
+            else:
+                _WORKER_FEATURE_CACHE.clear()
+                for task in detect_tasks:
+                    if cancel and cancel.is_set():
+                        raise RuntimeError("Tie-point matching cancelled")
+                    img_idx = task[0]
+                    if progress:
+                        progress(step, total_steps, f"Detecting SIFT features: {imgs[img_idx]}")
+                    step += 1
+                    idx_out, n_kp = _detect_image_task(task)
+                    if n_kp > 0:
+                        valid_indices.append(idx_out)
+
+            # Build candidate pairs (all pairs, or spatial preselection if requested)
+            cand_pairs: list[tuple[int, int, int, str, str]] = []
+            pair_order = 0
+            for ii in range(len(valid_indices)):
+                idx_a = valid_indices[ii]
+                a = imgs[idx_a]
+                for jj in range(ii + 1, len(valid_indices)):
+                    idx_b = valid_indices[jj]
+                    b = imgs[idx_b]
+                    if (options.reference_preselection and options.max_pair_distance_m > 0
+                            and positions_xy and a in positions_xy and b in positions_xy):
+                        dx = positions_xy[a][0] - positions_xy[b][0]
+                        dy = positions_xy[a][1] - positions_xy[b][1]
+                        if math.hypot(dx, dy) > options.max_pair_distance_m:
+                            continue
+                    cand_pairs.append((pair_order, idx_a, idx_b, a, b))
+                    pair_order += 1
+
+            total_steps = len(imgs) + max(1, len(cand_pairs))
+            raw_verified: list[tuple[int, str, str, np.ndarray, np.ndarray]] = []
+
+            if cand_pairs:
+                if use_pool and pool is not None and len(cand_pairs) > 1:
+                    batch_size = max(1, min(8, (len(cand_pairs) + workers * 4 - 1) // (workers * 4)))
+                    pair_tasks = [
+                        (
+                            cand_pairs[k:k + batch_size],
+                            float(options.ratio_threshold),
+                            int(options.tiepoint_limit),
+                            float(options.ransac_reproj_px),
+                            int(options.min_inliers),
+                            cache_dir,
+                        )
+                        for k in range(0, len(cand_pairs), batch_size)
+                    ]
+
+                    def _on_batch(b_idx: int, _res: object) -> None:
+                        nonlocal step
+                        step += len(pair_tasks[b_idx][0])
+                        if progress:
+                            last = pair_tasks[b_idx][0][-1]
+                            progress(step, total_steps, f"Matched {Path(last[3]).name} <-> {Path(last[4]).name}")
+
+                    batch_outputs = _run_pool_cancellable(
+                        pool, _verify_pair_batch_task, pair_tasks, cancel=cancel, on_item=_on_batch
+                    )
+                    for part in batch_outputs:
+                        raw_verified.extend(part)
+                else:
+                    _WORKER_FEATURE_CACHE.clear()
+                    for item in cand_pairs:
+                        if cancel and cancel.is_set():
+                            raise RuntimeError("Tie-point matching cancelled")
+                        if progress:
+                            progress(step, total_steps, f"Matching {Path(item[3]).name} <-> {Path(item[4]).name}")
+                        step += 1
+                        raw_verified.extend(
+                            _verify_pair_batch_task((
+                                [item],
+                                float(options.ratio_threshold),
+                                int(options.tiepoint_limit),
+                                float(options.ransac_reproj_px),
+                                int(options.min_inliers),
+                                cache_dir,
+                            ))
+                        )
+                    _WORKER_FEATURE_CACHE.clear()
+        finally:
+            _WORKER_FEATURE_CACHE.clear()
+            if pool is not None:
+                try:
+                    pool.close()
+                except Exception:
+                    pool.terminate()
+                pool.join()
+
+        # Sort by original pair order for 100% deterministic track assembly regardless of worker timing
+        raw_verified.sort(key=lambda item: item[0])
+        verified_pairs = [
+            (a, b, list(zip(q_arr.tolist(), t_arr.tolist())))
+            for _, a, b, q_arr, t_arr in raw_verified
+        ]
+
+        # Load keypoints from disk cache only for images participating in verified pairs
+        used_names = {a for a, _, _ in verified_pairs} | {b for _, b, _ in verified_pairs}
+        name_to_idx = {imgs[idx]: idx for idx in valid_indices}
+        keypoints: dict[str, np.ndarray] = {
+            im: np.load(Path(cache_dir) / f"kp_{name_to_idx[im]}.npy")
+            for im in sorted(used_names)
+        }
 
     tracks = build_tracks_from_pairs(verified_pairs, keypoints, min_track_len=options.min_track_len)
     return TiePointSet(
         name=name,
         tracks=tracks,
         provider="opencv_sift",
-        metadata={"options": asdict(options), "verified_pairs": len(verified_pairs)},
+        metadata={
+            "options": asdict(options),
+            "workers_used": min(workers, max(len(imgs), 1)) if use_pool else 1,
+            "verified_pairs": len(verified_pairs),
+        },
     )
 
 
