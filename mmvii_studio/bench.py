@@ -80,6 +80,10 @@ class Preset:
     # Generous wall-clock CI budgets (seconds). Tuned to catch algorithmic regressions
     # (e.g. accidental O(N^2) or unvectorized loops) without flaking on shared runners.
     budgets_s: dict[str, float]
+    sift_images: int = 12
+    sift_size: tuple[int, int] = (1280, 960)
+    sift_keypoints: int = 3500
+    default_cases: tuple[str, ...] | None = None
 
 
 PRESETS: dict[str, Preset] = {
@@ -262,6 +266,40 @@ PRESETS: dict[str, Preset] = {
             "mesh_obj": 40.0,
             "lidar_icp": 25.0,
         },
+    ),
+    "matching": Preset(
+        name="matching",
+        quality_images=8,
+        quality_size=(640, 480),
+        track_cams=16,
+        track_pairs_matches=4_000,
+        nixy_tracks=3_000,
+        clean_cams=12,
+        clean_tracks=5_000,
+        ori_poses=30,
+        ortho_cams=4,
+        ortho_img_size=(320, 240),
+        ortho_grid=200,
+        refl_frames=4,
+        refl_size=(640, 480),
+        ground_pts=40_000,
+        ground_grid_span=100.0,
+        dem_pts=30_000,
+        dem_res=1.0,
+        vol_dem_size=256,
+        ms_captures=4,
+        ms_img_size=(160, 160),
+        ms_ortho_grid=160,
+        mask_images=4,
+        mask_size=(480, 360),
+        mesh_dem_size=128,
+        lidar_icp_pts=800,
+        lidar_voxel_pts=40_000,
+        budgets_s={"sift_match": 30.0},
+        sift_images=16,
+        sift_size=(1600, 1200),
+        sift_keypoints=3500,
+        default_cases=("sift_match",),
     ),
 }
 
@@ -904,6 +942,87 @@ def _bench_lidar_icp(preset: Preset, _work: Path) -> BenchResult:
     )
 
 
+def _bench_sift_match(preset: Preset, work: Path) -> BenchResult:
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "sift_match benchmark requires opencv-python-headless (optional dependency)."
+        ) from exc
+
+    rng = np.random.default_rng(4901)
+    n_imgs = preset.sift_images
+    w, h = preset.sift_size
+    sdir = work / "sift_match_bench"
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    # Synthesize a textured aerial mosaic with rich multi-scale features, then crop
+    # overlapping camera frames (60% forward overlap across 2 flight strips).
+    cols_grid = max(2, n_imgs // 2)
+    rows_grid = max(1, (n_imgs + cols_grid - 1) // cols_grid)
+    step_x, step_y = int(w * 0.35), int(h * 0.45)
+    canvas_w = w + (cols_grid - 1) * step_x + 32
+    canvas_h = h + (rows_grid - 1) * step_y + 32
+    canvas = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    for scale in (8, 24, 64):
+        low = rng.normal(0.0, 45.0, (max(2, canvas_h // scale), max(2, canvas_w // scale))).astype(np.float32)
+        canvas += cv2.resize(low, (canvas_w, canvas_h), interpolation=cv2.INTER_LINEAR)
+    # Add crisp high-contrast blobs/corners so SIFT hits keypoint_limit reliably
+    for _ in range(max(1200, n_imgs * 150)):
+        cx = int(rng.integers(12, canvas_w - 12))
+        cy = int(rng.integers(12, canvas_h - 12))
+        rad = int(rng.integers(3, 11))
+        val = float(rng.choice([-110.0, 110.0]))
+        cv2.circle(canvas, (cx, cy), rad, val, -1)
+    mosaic = np.clip(128.0 + canvas, 0.0, 255.0).astype(np.uint8)
+
+    rel_paths: list[str] = []
+    positions_xy: dict[str, tuple[float, float]] = {}
+    for i in range(n_imgs):
+        r, c = divmod(i, cols_grid)
+        x0, y0 = 16 + c * step_x, 16 + r * step_y
+        crop = mosaic[y0:y0 + h, x0:x0 + w]
+        fname = f"frame_{i:03d}.jpg"
+        cv2.imwrite(str(sdir / fname), crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        rel_paths.append(fname)
+        positions_xy[fname] = (float(x0 + w * 0.5), float(y0 + h * 0.5))
+
+    opts = tpmod.MatchOptions(
+        downscale=1,
+        keypoint_limit=preset.sift_keypoints,
+        tiepoint_limit=4000,
+        reference_preselection=True,
+        max_pair_distance_m=float(max(step_x, step_y) * 2.1),
+        min_track_len=2,
+        workers=0,
+    )
+
+    def run() -> str:
+        tp = tpmod.match_photos_opencv(sdir, rel_paths, name="BenchSIFT", options=opts, positions_xy=positions_xy)
+        return (
+            f"workers={tp.metadata.get('workers_used', 1)}, "
+            f"pairs={tp.metadata.get('verified_pairs', 0)}, tracks={len(tp.tracks)}"
+        )
+
+    n_pairs = sum(
+        1
+        for i in range(n_imgs)
+        for j in range(i + 1, n_imgs)
+        if np.hypot(
+            positions_xy[rel_paths[i]][0] - positions_xy[rel_paths[j]][0],
+            positions_xy[rel_paths[i]][1] - positions_xy[rel_paths[j]][1],
+        ) <= opts.max_pair_distance_m
+    )
+    return _measure(
+        "sift_match",
+        f"{n_imgs}x {w}x{h} SIFT ({preset.sift_keypoints} kp, {n_pairs} pairs)",
+        float(n_pairs),
+        "pair",
+        preset.budgets_s.get("sift_match"),
+        run,
+    )
+
+
 _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "quality": _bench_quality,
     "track_build": _bench_track_build,
@@ -919,6 +1038,7 @@ _RUNNERS: dict[str, Callable[[Preset, Path], BenchResult]] = {
     "masks": _bench_masks,
     "mesh_obj": _bench_mesh_obj,
     "lidar_icp": _bench_lidar_icp,
+    "sift_match": _bench_sift_match,
 }
 
 
@@ -929,10 +1049,11 @@ def run_suite(
     if preset_name not in PRESETS:
         raise ValueError(f"Unknown preset {preset_name!r}; expected one of {tuple(PRESETS)}")
     preset = PRESETS[preset_name]
-    selected = list(ALL_CASES if not cases else cases)
+    default_selected = preset.default_cases if preset.default_cases is not None else ALL_CASES
+    selected = list(default_selected if not cases else cases)
     for c in selected:
         if c not in _RUNNERS:
-            raise ValueError(f"Unknown benchmark case {c!r}; expected one of {ALL_CASES}")
+            raise ValueError(f"Unknown benchmark case {c!r}; expected one of {tuple(_RUNNERS)}")
 
     results: list[BenchResult] = []
     t_all = time.perf_counter()
