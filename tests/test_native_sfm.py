@@ -451,6 +451,8 @@ def test_vectorized_ratio_matcher_matches_bfmatcher_and_parallel_determinism(tmp
     bf_set = {(p[0].queryIdx, p[0].trainIdx) for p in raw if len(p) == 2 and p[0].distance < 0.75 * p[1].distance}
     qi, ti = tpmod._match_descriptors_ratio(da, na, db, nb, 0.75, 4000, 8)
     assert set(zip(qi.tolist(), ti.tolist())) == bf_set
+    qi_c, ti_c = tpmod._match_descriptors_ratio(da, na, db, nb, 0.75, 4000, 8, chunk_rows=128)
+    assert set(zip(qi_c.tolist(), ti_c.tolist())) == bf_set
 
     # 2. Serial (workers=1) and parallel (workers=2) runs produce identical pairs & tracks
     canvas = np.zeros((700, 1300), dtype=np.float32)
@@ -481,6 +483,12 @@ def test_vectorized_ratio_matcher_matches_bfmatcher_and_parallel_determinism(tmp
     assert serial.metadata["verified_pairs"] == parallel_a.metadata["verified_pairs"]
     assert [(t.track_id, t.obs) for t in serial.tracks] == [(t.track_id, t.obs) for t in parallel_a.tracks]
     assert [(t.track_id, t.obs) for t in parallel_a.tracks] == [(t.track_id, t.obs) for t in parallel_b.tracks]
+
+    # Also verify JPEG downscale=2 reduced-scale decode keeps serial == parallel determinism
+    ds_s = tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(downscale=2, keypoint_limit=1200, workers=1))
+    ds_p = tpmod.match_photos_opencv(tmp_path, names, options=tpmod.MatchOptions(downscale=2, keypoint_limit=1200, workers=2))
+    assert len(ds_s.tracks) > 10
+    assert [(t.track_id, t.obs) for t in ds_s.tracks] == [(t.track_id, t.obs) for t in ds_p.tracks]
 
     # 3. Cancellation stops the spawned pool promptly (<1 s after signal)
     ev = threading.Event()
