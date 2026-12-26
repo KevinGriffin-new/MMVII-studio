@@ -185,3 +185,52 @@ position and rejects missing coverage, low contrast, a correlation below 0.6 or 
 the search boundary. Offsets are measured at pixel centres. This is a local check using
 the same imagery and withheld survey coordinates. Two points cannot certify the map,
 and the output pixel spacing is not an accuracy estimate.
+
+### Inventory and independent control check for the complete flight
+
+```sh
+python scripts/check_aerial_block.py /path/to/sample
+python scripts/profile_aerial.py /path/to/sample /path/to/new-run --full-sparse --link-images
+```
+
+The first command only reads metadata and lists missing photos. The second runs a full
+sparse reconstruction in a new directory. Omit `--link-images` to copy the input photos.
+If you use symbolic links, keep the source directory in place. The 444 image names come
+from the camera manifest, not the longer GNSS table. The check requires exactly one
+matching reference per camera and all 444 files before starting reconstruction.
+
+The supplied survey table contains 17 distinct target IDs. Target 12 has no manually
+pinned observations. Targets 2 and 15 are disabled in the reference project. They join
+the two earlier checks (7 and 11) in a fixed holdout set. The 12 remaining targets
+determine a seven-parameter similarity transformation after each native adjustment.
+No survey target coordinates enter bundle adjustment. Both solutions use identical
+control IDs. Only the constrained adjustment has camera position priors. The code reads
+camera names and pinned image observations from the archives, never adjusted poses.
+
+`project/block-check.json` records checkpoint residuals (transformed minus survey,
+metres) and horizontal and height RMSE over the four withheld points. The full run
+allows up to one hour per native command and stops after sparse validation. The 32-photo stereo pairing and map checks are specific
+to their original flight strips.
+
+### Resource measurements and stereo comparison
+
+```sh
+python scripts/profile_aerial.py /path/to/sample /path/to/new-small-run
+python scripts/compare_aerial_rectification.py /path/to/new-small-run/project /path/to/new-small-run/project/NativePair
+```
+
+The first command runs the existing 32-image sparse and dense product checks in fresh
+processes. The output `profile.json` records elapsed wall time and exit status for each
+stage, including failures. On macOS and Linux, Python and child peak resident sizes
+are separate high-water marks from getrusage in MiB. They cannot be summed to obtain
+concurrent memory consumption. The child field may exclude grandchildren. Other systems
+report timing and status only.
+
+The second command uses native MMVII EpipRectification on frames 54 and 55, reads
+the rectified camera models and validity masks, then compares against OpenCV
+rectification on the same pair. Both paths use OpenCV StereoSGBM and report the
+median height within one metre of target 7. MMVII resamples full-resolution images
+to disk before reduction. OpenCV starts with reduced JPEGs in memory. The recorded
+times include those differences and are not a controlled kernel benchmark.
+DenseMatchEpipGen requires a separate matching backend. This comparison does not
+measure a native MMV1 or PSMNet matcher.
